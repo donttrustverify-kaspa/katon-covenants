@@ -1,0 +1,165 @@
+pragma silverscript ^0.1.0;
+
+// One cell. It records today's graduation target in sompi, which only the
+// peg key writes, and the Treasury inbox and launch fee terms it was born
+// with, which no entry changes. Rotating the peg key takes the offline guard
+// set at genesis and the new peg key. The daily key cannot change the guard,
+// and the guard cannot move the target. The carrier stays on this cell: the
+// input authorizes no other output, and nothing here can spend another covenant.
+//
+// A script reads only the inputs its own transaction spends, so `activate`
+// (curve.sil) reads the peg by spending it through `read`. `read` is open
+// to anyone, in a transaction that also pays the Treasury the launch fee,
+// and continues the cell unchanged. Moving the cell costs a launch fee.
+//
+// The launch fee at a target: launchFeeUsdCents at the price the target
+// implies (graduationTargetUsdCents per target), rounded up. `activate`
+// charges the same.
+//
+// A script can require tx.time >= t and cannot require tx.time < t, so how
+// old the target is is checked by the reader, not here. The stamp is still
+// bounded by the locktime, so a confirmed update cannot claim a future time.
+//
+// The stamp field is 56 bytes: the stamp, the guard key, the day's opening
+// target, and the millisecond that count started. One field, so those four
+// values take the stack slot the stamp already had.
+// docs/kaspa-reference/silverscript/cheat-sheet.md.
+
+contract PegCell(
+    byte[32] initPegKey,
+    int initGraduationTargetSompi,
+    byte[56] initClock,
+    byte[32] initTreasury,
+    int initLaunchFeeUsdCents,
+    int initGraduationTargetUsdCents
+) {
+    byte[32] constant ZERO_KEY = byte[32](0x0000000000000000000000000000000000000000000000000000000000000000);
+    // Absolute-locktime domain split. docs/kaspa-reference/silverscript/cheat-sheet.md.
+    int constant LOCK_TIME_THRESHOLD = 500_000_000_000;
+    // activate's inputs: the curve, its reserve, this cell, and one funding input.
+    int constant MAX_ACTIVATE_INPUTS = 4;
+    // Inclusive sompi band. docs/kaspa-reference/rusty-kaspa/script-engine.md.
+    int constant FLOOR = 16_000_000;
+    int constant CEILING = 11_712_218_459_999_999;
+    int constant DAY_MS = 86_400_000;
+    int constant FOUR_DAYS_MS = 345_600_000;
+    int constant MAX_ELAPSED_MS = 3_456_000_000;
+
+    byte[32] pegKey = initPegKey;
+    int graduationTargetSompi = initGraduationTargetSompi;
+    byte[56] clock = initClock;
+    byte[32] treasury = initTreasury;
+    int launchFeeUsdCents = initLaunchFeeUsdCents;
+    int graduationTargetUsdCents = initGraduationTargetUsdCents;
+
+    // SIGHASH_ALL is wire byte 0x01. docs/kaspa-reference/rusty-kaspa/sighash.md.
+    function require_signed(byte[32] key, byte[65] signature) {
+        require(key != ZERO_KEY);
+        require(byte[](signature).slice(64, 65) == byte[](0x01));
+        require(checkSig(sig(signature), pubkey(key)));
+    }
+
+    // This input is the whole family, and its only authorized output is the
+    // continuation at `out`, carrying the same sompi and the same terms.
+    function continue_cell(int out, byte[32] next_key, int next_target, byte[56] next_clock) {
+        byte[32] id = OpInputCovenantId(this.activeInputIndex);
+        require(OpCovInputCount(id) == 1);
+        require(OpCovOutputCount(id) == 1);
+        require(OpAuthOutputCount(this.activeInputIndex) == 1);
+        require(OpOutputCovenantId(out) == id);
+        require(tx.outputs[out].value == tx.inputs[this.activeInputIndex].value);
+        validateOutputState(out, State {
+            pegKey: next_key,
+            graduationTargetSompi: next_target,
+            clock: next_clock,
+            treasury: treasury,
+            launchFeeUsdCents: launchFeeUsdCents,
+            graduationTargetUsdCents: graduationTargetUsdCents
+        });
+    }
+
+    entry update(int next_target, int next_updated_at, byte[65] signature) {
+        require_signed(pegKey, signature);
+        require(next_updated_at >= LOCK_TIME_THRESHOLD);
+        require(tx.time >= temporal(next_updated_at));
+        require(next_target >= FLOOR);
+        require(next_target <= CEILING);
+        byte[56] next_clock = clock;
+        {
+            int updated_at = int(byte[8](byte[](clock).slice(0, 8)));
+            int epoch_target = int(byte[8](byte[](clock).slice(40, 48)));
+            int epoch_at = int(byte[8](byte[](clock).slice(48, 56)));
+            require(next_updated_at > updated_at);
+            require(epoch_target >= FLOOR);
+            require(epoch_target <= CEILING);
+            require(next_updated_at >= epoch_at);
+            {
+                int elapsed = next_updated_at - epoch_at;
+                int capped = elapsed;
+                if (capped > MAX_ELAPSED_MS) {
+                    capped = MAX_ELAPSED_MS;
+                }
+                // docs/kaspa-reference/rusty-kaspa/script-engine.md: OpMul aborts when the product exceeds a script int.
+                int quot = epoch_target / FOUR_DAYS_MS;
+                int rem = epoch_target % FOUR_DAYS_MS;
+                int allowance = quot * capped + (rem * capped) / FOUR_DAYS_MS;
+                require(next_target + allowance >= epoch_target);
+                require(epoch_target + allowance >= next_target);
+                if (elapsed >= DAY_MS) {
+                    epoch_target = next_target;
+                    epoch_at = next_updated_at;
+                }
+            }
+            next_clock = byte[56](byte[](next_updated_at as byte[8]) + byte[](clock).slice(8, 40) + byte[](epoch_target as byte[8]) + byte[](epoch_at as byte[8]));
+        }
+        continue_cell(0, pegKey, next_target, next_clock);
+    }
+
+    // The offline guard and the new key both sign. The daily key cannot
+    // replace itself. The target, the stamp, the opening, and the guard stay.
+    entry rotate(byte[32] next_key, byte[65] guard_sig, byte[65] next_sig) {
+        {
+            byte[32] guard = byte[32](byte[](clock).slice(8, 40));
+            require_signed(guard, guard_sig);
+        }
+        require(next_key != pegKey);
+        require_signed(next_key, next_sig);
+        continue_cell(0, next_key, graduationTargetSompi, clock);
+    }
+
+    // A P2PK spend whose witness is one 65-byte push ending in SIGHASH_ALL
+    // (0x01): whoever signs it commits to every output.
+    // docs/kaspa-reference/rusty-kaspa/sighash.md (rusty-kaspa 01b532e8).
+    function require_p2pk_signed_all(int i) {
+        byte[] spk = tx.inputs[i].scriptPubKey;
+        require(spk.length == 36);
+        require(spk.slice(0, 3) == byte[](0x000020));
+        require(spk.slice(35, 36) == byte[](0xac));
+        require(OpTxInputScriptSigLen(i) == 66);
+        require(OpTxInputScriptSigSubstr(i, 0, 1) == byte[](0x41));
+        require(OpTxInputScriptSigSubstr(i, 65, 66) == byte[](0x01));
+    }
+
+    // Every input with no covenant, whose id is 32 zero bytes
+    // (docs/kaspa-reference/kips/kip-0020-summary.md), is a funding input
+    // signed SIGHASH_ALL, so whoever funds the spend commits to every output,
+    // the change included.
+    function require_funding_signed_all() {
+        require(tx.inputs.length <= MAX_ACTIVATE_INPUTS);
+        byte[32] none = ZERO_KEY;
+        for (i, 0, tx.inputs.length, MAX_ACTIVATE_INPUTS) {
+            if (OpInputCovenantId(i) == none) {
+                require_p2pk_signed_all(i);
+            }
+        }
+    }
+
+    // Output `fee_out` pays the Treasury exactly the launch fee at the
+    // current target. The cell continues unchanged at `out`.
+    entry read(int out, int fee_out) {
+        require_funding_signed_all();
+        require(tx.outputs[fee_out].scriptPubKey == byte[](new ScriptPubKeyP2SH(treasury)));
+        require(tx.outputs[fee_out].value == graduationTargetSompi / graduationTargetUsdCents * launchFeeUsdCents + (graduationTargetSompi % graduationTargetUsdCents * launchFeeUsdCents + graduationTargetUsdCents - 1) / graduationTargetUsdCents);
+        continue_cell(out, pegKey, graduationTargetSompi, clock);
+    }
+}

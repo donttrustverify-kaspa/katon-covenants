@@ -1,0 +1,567 @@
+pragma silverscript ^0.1.0;
+
+// One of the K opening shards a curve spawns at `activate`, under the launch
+// id. While COUNTING it tallies order slips: `count` spends up to COUNT_BATCH
+// uncounted slips and re-creates each one, counted, at the output index of
+// its input. The totals and an outpoint hash chain commit to exactly the
+// slips counted. A slip count refuses, late or broken, never moves the
+// shard: its owner takes it back in full with the slip's own `refund`.
+// `abort_refund` returns a counted slip when the shard is still
+// uncollected long after the window. The curve collects the
+// tally, seals one clearing price for every shard, and funds the shard with
+// its token budget. In PAYOUT, `settle` pays out its counted slips, two per
+// transaction, at that one price with pro-rata fills.
+//
+// Every entry but `paired` runs at input 0 and pins the input and output
+// counts: a slip delegates to whatever transaction input 0 approves.
+//
+// `paired` hands the shard to the curve. The launch id's family is the
+// curve, its shards, and the slips they counted, and every member's entries
+// rule out a shard at input 0 beside another shard: `count` takes one
+// launch-id input, `abort_refund` and `settle` read every other one
+// as a slip by its template, and `paired` itself never runs at input 0. A
+// counted slip never runs at input 0 either. So when input 0 carries this
+// launch id and this shard is elsewhere, input 0 is the curve, whose
+// `collect`, `fund`, and `absorb` write this shard's next state.
+
+contract OpeningShard(
+    int initPhase,
+    int initIndex,
+    int initWindowStart,
+    int initWindowDaa,
+    int initCountPeriodDaa,
+    int initRefundDelayDaa,
+    int initAbortDelayDaa,
+    int initSlipCount,
+    int initDemand,
+    int initEscrow,
+    int initForfeits,
+    byte[32] initChain,
+    int initMinOrder,
+    int initOrderCap,
+    int initDeposit,
+    int initFeeCap,
+    int initFullCost,
+    int initCurveSupply,
+    int initTokenScale,
+    int initLateForfeits,
+    int initCarrier,
+    byte[32] initCreator,
+    byte[32] initSlipTemplate,
+    int initSlipPrefixLen,
+    int initSlipSuffixLen,
+    byte[32] initSelfTemplate,
+    int initSelfPrefixLen,
+    int initSelfSuffixLen,
+    int initClearingTokens,
+    int initClearingKas,
+    int initTotalDemand,
+    int initTokenReserve,
+    int initSettled,
+    byte[32] initTokenCovenantId,
+    byte[32] initTokenTemplate,
+    int initTokenPrefixLen,
+    int initTokenSuffixLen,
+    byte[32] initExtension,
+    int initCellValue,
+    int initDemandPrefix
+) {
+    // mul_div reads b in MULDIV_DIGITS digits of 10 bits, top first, and is
+    // exact for any divisor under 2^52.
+    int constant MULDIV_RADIX = 1024;
+    int constant MULDIV_TOP_PLACE = 1152921504606846976;
+    int constant MULDIV_DIGITS = 7;
+    int constant MULDIV_DIVISOR_LIMIT = 4503599627370496;
+    int constant COUNT_BATCH = 4;
+    // A KCC-20 leader authorizes at most three token outputs and two
+    // delegates: two buyer cells and the remainder, two holdings.
+    int constant SETTLE_BATCH = 2;
+    // Whole tokens. Sixteen shards at this limit stay under the 2^52 divisor
+    // mul_div takes here and in the curve's `fund`.
+    int constant DEMAND_LIMIT = 281474976710656;
+    int constant PHASE_COUNTING = 0;
+    int constant PHASE_PAYOUT = 2;
+    byte constant OWNER_P2PK = 0x00;
+    byte constant OWNER_COVENANT = 0x04;
+    byte constant BORROW_OFF = 0x00;
+    byte[32] constant ZERO_ID = byte[32](0x0000000000000000000000000000000000000000000000000000000000000000);
+
+    int phase = initPhase;
+    // 1..K. A counted slip records it, and only this shard's payout settles it.
+    int index = initIndex;
+    // DAA score once recorded. At spawn it is minus the curve's start delay:
+    // the first spend records the score at which the activation was
+    // accepted plus that delay. 0, from an older curve, is no delay.
+    int windowStart = initWindowStart;
+    int windowDaa = initWindowDaa;
+    int countPeriodDaa = initCountPeriodDaa;
+    int refundDelayDaa = initRefundDelayDaa;
+    int abortDelayDaa = initAbortDelayDaa;
+    int slipCount = initSlipCount;
+    // Whole tokens. In base units, the demand every sompi in existence could
+    // escrow does not fit a script integer.
+    int demand = initDemand;
+    // Sompi: each counted slip's value, less the deposit.
+    int escrow = initEscrow;
+    // Sompi of forfeited deposits this shard holds above its carrier.
+    int forfeits = initForfeits;
+    // blake2b over every counted outpoint, its demand, and its value, in order.
+    byte[32] chain = initChain;
+    int minOrder = initMinOrder;
+    int orderCap = initOrderCap;
+    int deposit = initDeposit;
+    int feeCap = initFeeCap;
+    // curve_cost_floor(0, curveSupply): the escrow floor prices demand at
+    // the curve's average, which no clearing exceeds.
+    int fullCost = initFullCost;
+    int curveSupply = initCurveSupply;
+    int tokenScale = initTokenScale;
+    int lateForfeits = initLateForfeits;
+    int carrier = initCarrier;
+    byte[32] creator = initCreator;
+    byte[32] slipTemplate = initSlipTemplate;
+    int slipPrefixLen = initSlipPrefixLen;
+    int slipSuffixLen = initSlipSuffixLen;
+    // This shard's own template, which every slip it counts must name.
+    byte[32] selfTemplate = initSelfTemplate;
+    int selfPrefixLen = initSelfPrefixLen;
+    int selfSuffixLen = initSelfSuffixLen;
+    int clearingTokens = initClearingTokens;
+    int clearingKas = initClearingKas;
+    // Whole tokens: every shard's demand.
+    int totalDemand = initTotalDemand;
+    int tokenReserve = initTokenReserve;
+    int settled = initSettled;
+    byte[32] tokenCovenantId = initTokenCovenantId;
+    byte[32] tokenTemplate = initTokenTemplate;
+    int tokenPrefixLen = initTokenPrefixLen;
+    int tokenSuffixLen = initTokenSuffixLen;
+    byte[32] extension = initExtension;
+    int cellValue = initCellValue;
+    // Whole tokens demanded by shards 1..index-1. `collect` writes it, in
+    // index order, before the clearing exists.
+    int demandPrefix = initDemandPrefix;
+
+    // OrderSlip's state, field for field.
+    struct SlipView {
+        byte[32] launchId;
+        byte[32] owner;
+        int demand;
+        int refundDaa;
+        int shard;
+        byte[32] shardTemplate;
+        int shardPrefixLen;
+        int shardSuffixLen;
+        int prefix;
+    }
+
+    struct Kcc20Cell {
+        byte[32] token_template;
+        int amount;
+        byte[32] owner;
+        byte owner_scheme;
+        byte borrow_scheme;
+        byte[32] borrow_guard;
+        byte[32] extension_commitment;
+    }
+
+    // floor(a * b / d), or the ceiling when `up` is 1, with no intermediate
+    // over 2^63: each step carries a remainder under d times one digit.
+    function mul_div(int a, int b, int d, int up) : int {
+        require(a >= 0);
+        require(b >= 0);
+        require(d > 0);
+        require(d < MULDIV_DIVISOR_LIMIT);
+        int r = a % d;
+        int quotient = 0;
+        int rest = 0;
+        int place = MULDIV_TOP_PLACE;
+        for (i, 0, MULDIV_DIGITS, MULDIV_DIGITS) {
+            int shifted = rest * MULDIV_RADIX;
+            int next = shifted % d + r * ((b / place) % MULDIV_RADIX);
+            quotient = quotient * MULDIV_RADIX + shifted / d + next / d;
+            rest = next % d;
+            place = place / MULDIV_RADIX;
+        }
+        int result = (a / d) * b + quotient;
+        if (up == 1 && rest > 0) {
+            result = result + 1;
+        }
+        return result;
+    }
+
+    // The KR-L10 birth pattern. Consensus records the score, so no signer
+    // can move the start earlier than the activation's acceptance plus the
+    // delay. An unaccepted input reads -1.
+    function window_start() : int {
+        int start = windowStart;
+        if (start <= 0) {
+            int born = OpTxInputDaaScore(this.activeInputIndex);
+            require(born > 0);
+            start = born - windowStart;
+        }
+        return start;
+    }
+
+    // A slip of this launch, uncounted, naming this shard's template.
+    function read_uncounted(int slip_input) : SlipView {
+        require(OpInputCovenantId(slip_input) == ZERO_ID);
+        SlipView slip = readInputStateWithTemplate(slip_input, slipPrefixLen, slipSuffixLen, slipTemplate);
+        require(slip.launchId == OpInputCovenantId(this.activeInputIndex));
+        require(slip.shard == 0);
+        require(slip.shardTemplate == selfTemplate);
+        require(slip.shardPrefixLen == selfPrefixLen);
+        require(slip.shardSuffixLen == selfSuffixLen);
+        require(slip.prefix == 0);
+        return slip;
+    }
+
+    // For an accepted slip: 0 when it follows every opening rule, 1 when it
+    // only arrived after the window, 2 when it broke any other rule.
+    function slip_fault(int slip_input, SlipView slip, int start) : int {
+        int broken = 0;
+        int score = OpTxInputDaaScore(slip_input);
+        require(score > 0);
+        if (score < start) {
+            broken = 1;
+        }
+        if (slip.refundDaa != start + windowDaa + refundDelayDaa) {
+            broken = 1;
+        }
+        if (slip.demand <= 0 || slip.demand > orderCap || slip.demand % tokenScale != 0) {
+            broken = 1;
+        }
+        int value = tx.inputs[slip_input].value;
+        if (value - deposit < minOrder) {
+            broken = 1;
+        }
+        if (broken == 0) {
+            if (value - deposit < mul_div(slip.demand / tokenScale, fullCost, curveSupply / tokenScale, 1)) {
+                broken = 1;
+            }
+        }
+        int fault = 0;
+        if (broken == 1) {
+            fault = 2;
+        } else {
+            if (score > start + windowDaa) {
+                fault = 1;
+            }
+        }
+        return fault;
+    }
+
+    // A slip this shard counted for this launch.
+    function read_counted(int slip_input, byte[32] launch) : SlipView {
+        require(OpInputCovenantId(slip_input) == launch);
+        SlipView slip = readInputStateWithTemplate(slip_input, slipPrefixLen, slipSuffixLen, slipTemplate);
+        require(slip.launchId == launch);
+        require(slip.shard == index);
+        return slip;
+    }
+
+    // The owner's existing cell of this token, released only by the owner's
+    // own KCC-20 signature. It counts when it carries at least half the
+    // Covenant Deposit.
+    function held_amount(int holding_input, byte[32] owner) : int {
+        require(OpInputCovenantId(holding_input) == tokenCovenantId);
+        Kcc20Cell holding = readInputStateWithTemplate(holding_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        require(holding.token_template == tokenTemplate);
+        require(holding.owner == owner);
+        require(holding.owner_scheme == OWNER_P2PK);
+        require(holding.borrow_scheme == BORROW_OFF);
+        require(2 * tx.inputs[holding_input].value >= cellValue);
+        // KCC-20 checks the signature and does not check the sighash byte.
+        // Wire SIGHASH_ALL is 0x01. docs/kaspa-reference/rusty-kaspa/sighash.md
+        // (rusty-kaspa v2.1.0 `01b532e8`).
+        require(OpTxInputScriptSigLen(holding_input) > 66);
+        require(OpTxInputScriptSigSubstr(holding_input, 0, 1) == byte[](0x41));
+        require(OpTxInputScriptSigSubstr(holding_input, 65, 66) == byte[](0x01));
+        return holding.amount;
+    }
+
+    // Output `out` pays `owner` between `low` and `high` on a plain P2PK script.
+    function pays_at(int out, byte[32] owner, int low, int high) {
+        byte[36] owner_spk = new ScriptPubKeyP2PK(pubkey(owner));
+        require(tx.outputs[out].scriptPubKey == byte[](owner_spk));
+        require(OpOutputCovenantId(out) == ZERO_ID);
+        require(tx.outputs[out].value >= low);
+        require(tx.outputs[out].value <= high);
+    }
+
+    function continue_counting(int next_start, int next_count, int next_demand, int next_escrow, int next_forfeits, byte[32] next_chain) {
+        continue_shard(next_start, next_count, next_demand, next_escrow, next_forfeits, next_chain, tokenReserve, settled);
+    }
+
+    // Output 0 is this shard, in the same phase, with these totals.
+    function continue_shard(int next_start, int next_count, int next_demand, int next_escrow, int next_forfeits, byte[32] next_chain, int next_reserve, int next_settled) {
+        validateOutputState(0, State {
+            phase: phase,
+            index: index,
+            windowStart: next_start,
+            windowDaa: windowDaa,
+            countPeriodDaa: countPeriodDaa,
+            refundDelayDaa: refundDelayDaa,
+            abortDelayDaa: abortDelayDaa,
+            slipCount: next_count,
+            demand: next_demand,
+            escrow: next_escrow,
+            forfeits: next_forfeits,
+            chain: next_chain,
+            minOrder: minOrder,
+            orderCap: orderCap,
+            deposit: deposit,
+            feeCap: feeCap,
+            fullCost: fullCost,
+            curveSupply: curveSupply,
+            tokenScale: tokenScale,
+            lateForfeits: lateForfeits,
+            carrier: carrier,
+            creator: creator,
+            slipTemplate: slipTemplate,
+            slipPrefixLen: slipPrefixLen,
+            slipSuffixLen: slipSuffixLen,
+            selfTemplate: selfTemplate,
+            selfPrefixLen: selfPrefixLen,
+            selfSuffixLen: selfSuffixLen,
+            clearingTokens: clearingTokens,
+            clearingKas: clearingKas,
+            totalDemand: totalDemand,
+            tokenReserve: next_reserve,
+            settled: next_settled,
+            tokenCovenantId: tokenCovenantId,
+            tokenTemplate: tokenTemplate,
+            tokenPrefixLen: tokenPrefixLen,
+            tokenSuffixLen: tokenSuffixLen,
+            extension: extension,
+            cellValue: cellValue,
+            demandPrefix: demandPrefix
+        });
+    }
+
+    // Inputs 1..n are uncounted slips and outputs 1..n their counted copies.
+    // Each copy keeps its slip's value less at most feeCap, which pays the
+    // network fee; the shard's own value does not change.
+    entry count(int n) {
+        require(phase == PHASE_COUNTING);
+        require(this.activeInputIndex == 0);
+        require(n >= 1);
+        require(n <= COUNT_BATCH);
+        require(tx.inputs.length == n + 1);
+        require(tx.outputs.length == n + 1);
+        byte[32] launch = OpInputCovenantId(0);
+        require(OpCovInputCount(launch) == 1);
+        require(OpCovOutputCount(launch) == n + 1);
+        require(OpOutputCovenantId(0) == launch);
+        require(tx.outputs[0].value == tx.inputs[0].value);
+        int start = window_start();
+        int next_demand = demand;
+        int next_escrow = escrow;
+        byte[32] next_chain = chain;
+        for (i, 1, n + 1, COUNT_BATCH + 1) {
+            SlipView slip = read_uncounted(i);
+            require(slip_fault(i, slip, start) == 0);
+            int value = tx.inputs[i].value;
+            int counted_value = tx.outputs[i].value;
+            require(OpOutputCovenantId(i) == launch);
+            require(counted_value <= value);
+            require(counted_value >= value - feeCap);
+            next_demand = next_demand + slip.demand / tokenScale;
+            validateOutputStateWithInputTemplate(i, SlipView {
+                launchId: slip.launchId,
+                owner: slip.owner,
+                demand: slip.demand,
+                refundDaa: slip.refundDaa,
+                shard: index,
+                shardTemplate: slip.shardTemplate,
+                shardPrefixLen: slip.shardPrefixLen,
+                shardSuffixLen: slip.shardSuffixLen,
+                prefix: next_demand
+            }, i, slipPrefixLen, slipSuffixLen, slipTemplate);
+            next_escrow = next_escrow + counted_value - deposit;
+            next_chain = blake2b(byte[](next_chain) + byte[](OpOutpointTxId(i)) + byte[](OpOutpointIndex(i) as byte[4]) + byte[](slip.demand as byte[8]) + byte[](value as byte[8]));
+        }
+        require(next_demand <= DEMAND_LIMIT);
+        continue_counting(start, slipCount + n, next_demand, next_escrow, forfeits, next_chain);
+    }
+
+    // The curve at input 0 collects, funds, or absorbs this shard. A shard in
+    // PAYOUT leaves only once every slip it counted is settled.
+    entry paired() {
+        require(this.activeInputIndex > 0);
+        require(OpInputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
+        require(phase != PHASE_PAYOUT || settled == slipCount);
+    }
+
+    // Inputs: this shard (0) and a slip it counted (1), with the shard still
+    // uncollected abortDelayDaa after the window end. The slip goes back to
+    // its owner at output 1, less at most feeCap, and leaves the tally. The
+    // chain records the removal with a 0xff tag, so it never reads as a count.
+    entry abort_refund() {
+        require(phase == PHASE_COUNTING);
+        require(this.activeInputIndex == 0);
+        require(windowStart > 0);
+        require(tx.daa >= windowStart + windowDaa + abortDelayDaa);
+        require(tx.inputs.length == 2);
+        require(tx.outputs.length == 2);
+        byte[32] launch = OpInputCovenantId(0);
+        require(OpCovInputCount(launch) == 2);
+        require(OpCovOutputCount(launch) == 1);
+        require(OpOutputCovenantId(0) == launch);
+        SlipView slip = read_counted(1, launch);
+        // Only the tail of the count chain. An earlier slip's prefix stays
+        // valid once the later ones are peeled off first.
+        require(slip.prefix == demand);
+        int value = tx.inputs[1].value;
+        require(tx.outputs[0].value == tx.inputs[0].value);
+        pays_at(1, slip.owner, value - feeCap, value);
+        int next_demand = demand - slip.demand / tokenScale;
+        int next_escrow = escrow - (value - deposit);
+        require(slipCount >= 1);
+        require(next_demand >= 0);
+        require(next_escrow >= 0);
+        byte[32] next_chain = blake2b(byte[](chain) + byte[](0xff) + byte[](OpOutpointTxId(1)) + byte[](OpOutpointIndex(1) as byte[4]) + byte[](slip.demand as byte[8]) + byte[](value as byte[8]));
+        continue_counting(windowStart, slipCount - 1, next_demand, next_escrow, forfeits, next_chain);
+    }
+
+    // Pays out up to SETTLE_BATCH slips this shard counted. Inputs: this
+    // shard (0), the slips (1..n), then, when `tokens` is 1, the shard's
+    // token budget cell, then the holdings of the slips with a hold flag, in
+    // slip order. Outputs: this shard (0); for each slip, in order, its token
+    // cell when it fills and then its refund; then, when `tokens` is 1, the
+    // budget's remainder.
+    //
+    // Every slip pays its payment to this shard. A filled slip's new cell
+    // carries cellValue from its deposit, or merges into the owner's holding
+    // and keeps the holding's KAS, and its refund is the rest less at most
+    // feeCap. A zero-fill slip also forfeits its deposit: its refund is
+    // exactly the rest, or nothing when the rest is under one deposit, and
+    // the shard pays the fee from what it keeps, at most feeCap. The shard's
+    // own value never pays a fee.
+    entry settle(int n, int tokens, int hold_a, int hold_b) {
+        // At most one holding flag. require is the assert
+        // (docs/kaspa-reference/silverscript/cheat-sheet.md).
+        require(hold_a * hold_b == 0);
+        require(phase == PHASE_PAYOUT);
+        require(this.activeInputIndex == 0);
+        require(n >= 1);
+        require(n <= SETTLE_BATCH);
+        require(tokens == 0 || tokens == 1);
+        require(settled + n <= slipCount);
+        byte[32] launch = OpInputCovenantId(0);
+        require(OpCovInputCount(launch) == n + 1);
+        require(OpCovOutputCount(launch) == 1);
+        require(OpOutputCovenantId(0) == launch);
+        int token_input = n + 1;
+        if (tokens == 1) {
+            require(OpInputCovenantId(token_input) == tokenCovenantId);
+            Kcc20Cell budget = readInputStateWithTemplate(token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+            require(budget.token_template == tokenTemplate);
+            require(budget.amount == tokenReserve);
+            require(budget.owner == launch);
+            require(budget.owner_scheme == OWNER_COVENANT);
+            require(budget.borrow_scheme == BORROW_OFF);
+            require(budget.extension_commitment == extension);
+        }
+        int next_input = token_input + tokens;
+        int out = 1;
+        int filled = 0;
+        int fills = 0;
+        int paid = 0;
+        int kept = 0;
+        int zero_fills = 0;
+        // The bound is the batch. A runtime for unrolls that many copies and
+        // checks end - start <= bound (silverscript v1.0.0 compiler/for.rs).
+        // end - start is n, already pinned by require(n <= SETTLE_BATCH), so
+        // a spare copy never runs and only adds mass.
+        for (i, 1, n + 1, SETTLE_BATCH) {
+            SlipView slip = read_counted(i, launch);
+            int value = tx.inputs[i].value;
+            // One global-prefix telescope per slip (unrolled SETTLE_BATCH times).
+            // fill = token slice; pay = KAS slice at the same cumulative bounds.
+            int clear_tokens = clearingTokens / tokenScale;
+            int f_end = mul_div(demandPrefix + slip.prefix, clear_tokens, totalDemand, 0);
+            int f_start = mul_div(demandPrefix + slip.prefix - slip.demand / tokenScale, clear_tokens, totalDemand, 0);
+            int fill = (f_end - f_start) * tokenScale;
+            require(fill <= slip.demand);
+            int pay = mul_div(f_end, clearingKas, clear_tokens, 0) - mul_div(f_start, clearingKas, clear_tokens, 0);
+            require(pay <= value - deposit);
+            int hold = hold_a;
+            if (i == 2) {
+                hold = hold_b;
+            }
+            paid = paid + pay;
+            if (fill > 0) {
+                require(tokens == 1);
+                int held = 0;
+                int owed = value - pay - cellValue;
+                int cell_value = cellValue;
+                if (hold == 1) {
+                    held = held_amount(next_input, slip.owner);
+                    owed = value - pay;
+                    cell_value = tx.inputs[next_input].value;
+                    next_input = next_input + 1;
+                } else {
+                    require(hold == 0);
+                }
+                require(OpOutputCovenantId(out) == tokenCovenantId);
+                require(tx.outputs[out].value == cell_value);
+                validateOutputStateWithInputTemplate(out, Kcc20Cell {
+                    token_template: tokenTemplate,
+                    amount: fill + held,
+                    owner: slip.owner,
+                    owner_scheme: OWNER_P2PK,
+                    borrow_scheme: BORROW_OFF,
+                    borrow_guard: ZERO_ID,
+                    extension_commitment: extension
+                }, token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+                pays_at(out + 1, slip.owner, owed - feeCap, owed);
+                out = out + 2;
+                filled = filled + 1;
+                fills = fills + fill;
+            } else {
+                require(hold == 0);
+                int take = deposit + pay;
+                if (value - take >= deposit) {
+                    pays_at(out, slip.owner, value - take, value - take);
+                    out = out + 1;
+                } else {
+                    take = value;
+                }
+                kept = kept + take - pay;
+                zero_fills = zero_fills + 1;
+            }
+        }
+        require(tx.inputs.length == next_input);
+        int remainder = tokenReserve - fills;
+        require(remainder >= 0);
+        if (settled + n == slipCount) {
+            require(remainder == 0);
+        }
+        if (tokens == 1) {
+            require(filled > 0);
+            require(OpCovInputCount(tokenCovenantId) == next_input - token_input);
+            require(OpCovOutputCount(tokenCovenantId) == filled + 1);
+            require(OpOutputCovenantId(out) == tokenCovenantId);
+            require(tx.outputs[out].value == tx.inputs[token_input].value);
+            validateOutputStateWithInputTemplate(out, Kcc20Cell {
+                token_template: tokenTemplate,
+                amount: remainder,
+                owner: launch,
+                owner_scheme: OWNER_COVENANT,
+                borrow_scheme: BORROW_OFF,
+                borrow_guard: ZERO_ID,
+                extension_commitment: extension
+            }, token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+            out = out + 1;
+        } else {
+            require(OpCovInputCount(tokenCovenantId) == 0);
+        }
+        require(tx.outputs.length == out);
+        int gain = tx.outputs[0].value - tx.inputs[0].value;
+        require(gain >= paid);
+        require(gain <= paid + kept);
+        require(gain >= paid + kept - zero_fills * feeCap);
+        continue_shard(windowStart, slipCount, demand, escrow, forfeits + gain - paid, chain, remainder, settled + n);
+    }
+}

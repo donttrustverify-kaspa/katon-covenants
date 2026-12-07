@@ -1,0 +1,582 @@
+pragma silverscript ^0.1.0;
+
+// Trading script of the linear curve. `open` on the launch family re-locks
+// the same covenant id onto this template, writing this script's own state:
+// only what a buy, a sell, or buy_graduate reads. The terms the launch
+// guarantees fix are constants here, each equal to curve.sil's (the
+// tx-builder parity test locks them together). The testnet-10 launch terms
+// differ only in the sell-fee fade, which the state carries, so both
+// networks trade on this one template. The end price is
+// The stored `p0` is the peg's graduation target in sompi. Prices are
+// `p(s) = target / (4N) × (1 + 3s/S)`. The reserve holds curveSupply − sold +
+// poolSupply. `poolSeed` is the nominal pool KAS that `activate` computed.
+// In the last END_ZONE_DIVISOR share of curve supply, only buy_graduate
+// may spend the curve: it buys every remaining token and births the pool
+// in the same transaction. Docs:
+// docs/kaspa-reference/rusty-kaspa/mass-and-fees.md (rusty-kaspa 01b532e8)
+// and docs/CURVE_SPEC.md.
+
+contract CurveTrade(
+    int initPhase,
+    int initSold,
+    int initGradTreasury,
+    int initGradPool,
+    int initP0,
+    int initCurveSupply,
+    int initPoolSupply,
+    int initPoolSeed,
+    byte[32] initMarker,
+    byte[32] initTokenCovenantId,
+    byte[32] initCreator,
+    byte[32] initTreasury,
+    byte[32] initTokenTemplate,
+    int initTokenPrefixLen,
+    int initTokenSuffixLen,
+    int initSellFeeStartBps,
+    int initFadeDaa
+) {
+    int constant MULDIV_RADIX = 1024;
+    int constant MULDIV_TOP_PLACE = 1152921504606846976;
+    int constant MULDIV_DIGITS = 7;
+    int constant MULDIV_DIVISOR_LIMIT = 4503599627370496;
+    // End zone: once curveSupply - sold <= curveSupply / END_ZONE_DIVISOR
+    // (0.5%), only buy_graduate may spend the curve.
+    int constant END_ZONE_DIVISOR = 200;
+    // Smallest Treasury output buy_graduate writes; the buyer pays any top-up.
+    int constant TREASURY_OUT_MIN = 100000000;
+    int constant MAX_TRADE_INPUTS = 12;
+    int constant PHASE_TRADING = 1;
+    int constant PHASE_GRADUATING = 5;
+    // Launch guarantees `activate` enforced (curve.sil).
+    int constant GUARANTEE_END_MULTIPLE = 4;
+    int constant GUARANTEE_CURVE_SHARE = 63;
+    int constant GUARANTEE_POOL_SHARE = 37;
+    int constant GUARANTEE_BPS = 10000;
+    int constant GUARANTEE_SWAP_FEE_BPS = 75;
+    int constant GUARANTEE_TREASURY_FEE_BPS = 35;
+    int constant GUARANTEE_CARRIER = 150000000;
+    int constant GUARANTEE_COVENANT_DEPOSIT = 150000000;
+    int constant GUARANTEE_TOKEN_SCALE = 1;
+    // Prices are millisompi per whole token, PRICE_SCALE to the sompi (curve.sil).
+    int constant PRICE_SCALE = 1000;
+    // The slip fee cap, which also bounds the network fee a seller pays from
+    // the payout.
+    int constant GUARANTEE_SLIP_FEE_CAP = 10000000;
+    // Policy ints curve.sil's launch guarantees require to be 1.
+    int constant MIN_RESERVE = 1;
+    int constant KAS_SCALE = 1;
+    int constant MIN_KAS = 1;
+    int constant MIN_TOKEN = 1;
+    // the Forge pool contract, which buy_graduate writes. Prefix then suffix, no state.
+    byte[32] constant POOL_TEMPLATE = byte[32](0xdffd57a3371a4b14a0275b200ba7bbf072c6b536f861f20fdbf50a007a65955a);
+    byte constant OWNER_P2PK = 0x00;
+    byte constant OWNER_COVENANT = 0x04;
+    byte constant BORROW_OFF = 0x00;
+    byte[32] constant ZERO_ID = byte[32](0x0000000000000000000000000000000000000000000000000000000000000000);
+
+    int phase = initPhase;
+    int sold = initSold;
+    int gradTreasury = initGradTreasury;
+    int gradPool = initGradPool;
+    int p0 = initP0;
+    int curveSupply = initCurveSupply;
+    int poolSupply = initPoolSupply;
+    int poolSeed = initPoolSeed;
+    // The activation marker: the curve's own covenant id, which no genesis
+    // output can carry.
+    byte[32] marker = initMarker;
+    byte[32] tokenCovenantId = initTokenCovenantId;
+    byte[32] creator = initCreator;
+    byte[32] treasury = initTreasury;
+    byte[32] tokenTemplate = initTokenTemplate;
+    int tokenPrefixLen = initTokenPrefixLen;
+    int tokenSuffixLen = initTokenSuffixLen;
+    int sellFeeStartBps = initSellFeeStartBps;
+    int fadeDaa = initFadeDaa;
+
+    struct Kcc20Cell {
+        byte[32] token_template;
+        int amount;
+        byte[32] owner;
+        byte owner_scheme;
+        byte borrow_scheme;
+        byte[32] borrow_guard;
+        byte[32] extension_commitment;
+    }
+
+    struct PoolState {
+        byte[32] tokenTemplate;
+        int tokenPrefixLen;
+        int tokenSuffixLen;
+        byte[32] treasury;
+        byte[32] extension;
+        int totalFeeBps;
+        int treasuryFeeBps;
+        int bps;
+        int kasScale;
+        int tokenScale;
+        int minKas;
+        int minToken;
+        int carrier;
+        int payoutMin;
+        int accrued;
+        int kasUnits;
+        int kasDust;
+        byte[32] tokenCovenantId;
+        int tokenReserve;
+        int sellFeeStartBps;
+        int fadeDaa;
+        int birthDaa;
+        int fadeElapsed;
+    }
+
+    // floor or ceil of a * b / d. Reads b in 10-bit digits, top first, as
+    // opening_shard.sil does; exact for any divisor under 2^52.
+    function mul_div(int a, int b, int d, int up) : int {
+        require(a >= 0);
+        require(b >= 0);
+        require(d > 0);
+        require(d < MULDIV_DIVISOR_LIMIT);
+        int r = a % d;
+        int quotient = 0;
+        int rest = 0;
+        int place = MULDIV_TOP_PLACE;
+        for (i, 0, MULDIV_DIGITS, MULDIV_DIGITS) {
+            int shifted = rest * MULDIV_RADIX;
+            int next = shifted % d + r * ((b / place) % MULDIV_RADIX);
+            quotient = quotient * MULDIV_RADIX + shifted / d + next / d;
+            rest = next % d;
+            place = place / MULDIV_RADIX;
+        }
+        int result = (a / d) * b + quotient;
+        if (up == 2) {
+            result = rest;
+        }
+        if (up == 1 && rest > 0) {
+            result = result + 1;
+        }
+        return result;
+    }
+
+    // Token amounts are base units. `p0` is the graduation target in sompi.
+    // cost = target × d × (2S + 6s + 3d) / (8 × N × S), floored or ceiled
+    // once, to the sompi. Remainder tracking keeps the 3-factor product exact.
+    function curve_cost_floor(int at_sold, int delta) : int {
+        int result = 0;
+        if (delta > 0) {
+            result = curve_cost(at_sold, delta, 0);
+        }
+        return result;
+    }
+
+    function curve_cost_ceil(int at_sold, int delta) : int {
+        int result = 0;
+        if (delta > 0) {
+            result = curve_cost(at_sold, delta, 1);
+        }
+        return result;
+    }
+
+    function curve_cost(int at_sold, int delta, int up) : int {
+        int N = whole_tokens(curveSupply + poolSupply);
+        int S = whole_tokens(curveSupply);
+        int d = whole_tokens(delta);
+        int s = whole_tokens(at_sold);
+        int k = 2 * S + 6 * s + 3 * d;
+        int eightS = 8 * S;
+        int q1 = mul_div(p0, d, N, 0);
+        int r1 = mul_div(p0, d, N, 2);
+        int q2 = mul_div(q1, k, eightS, 0);
+        int r2 = mul_div(q1, k, eightS, 2);
+        int carry = mul_div(r1, k, N, 0);
+        int remK = mul_div(r1, k, N, 2);
+        int extra = 0;
+        if (r2 + carry >= eightS) {
+            extra = 1;
+        }
+        int floor = q2 + extra;
+        int result = floor;
+        int exact = 0;
+        if (extra == 1) {
+            if (r2 + carry == eightS && remK == 0) {
+                exact = 1;
+            }
+        } else {
+            if (r2 == 0 && r1 == 0) {
+                exact = 1;
+            }
+        }
+        if (up == 1 && exact == 0) {
+            result = floor + 1;
+        }
+        return result;
+    }
+
+    function whole_tokens(int amount) : int {
+        require(amount % GUARANTEE_TOKEN_SCALE == 0);
+        return amount / GUARANTEE_TOKEN_SCALE;
+    }
+
+    function continue_curve(int output_index, int next_phase, int next_sold, int next_treasury, int next_pool) {
+        validateOutputState(output_index, State {
+            phase: next_phase,
+            sold: next_sold,
+            gradTreasury: next_treasury,
+            gradPool: next_pool,
+            p0: p0,
+            curveSupply: curveSupply,
+            poolSupply: poolSupply,
+            poolSeed: poolSeed,
+            marker: marker,
+            tokenCovenantId: tokenCovenantId,
+            creator: creator,
+            treasury: treasury,
+            tokenTemplate: tokenTemplate,
+            tokenPrefixLen: tokenPrefixLen,
+            tokenSuffixLen: tokenSuffixLen,
+            sellFeeStartBps: sellFeeStartBps,
+            fadeDaa: fadeDaa
+        });
+    }
+    // One covenant input may authorize several outputs with its id, and KCC-20
+    // releases the reserve to any input carrying that id. So every path pins
+    // the one output that carries the curve's id.
+    function require_single_curve(int output_index) {
+        require(OpCovInputCount(OpInputCovenantId(this.activeInputIndex)) == 1);
+        require(OpCovOutputCount(OpInputCovenantId(this.activeInputIndex)) == 1);
+        require(OpOutputCovenantId(output_index) == OpInputCovenantId(this.activeInputIndex));
+    }
+
+    // A script cannot count the outputs of a genesis group, and a twin under
+    // the same id could later spend whatever that id owns. Consensus derives
+    // the id as blake2b("CovenantID") over the authorizing outpoint and the
+    // group, so matching it against a one-output group authorized by this
+    // input proves there is no twin. P2SH outputs are script version 0.
+    function require_genesis(int output_index) : byte[32] {
+        require(OpCovInputCount(OpOutputCovenantId(output_index)) == 0);
+        require(tx.outputs[output_index].scriptPubKey.slice(0, 2) == byte[](0x0000));
+        require(blake2bWithKey(byte[](OpOutpointTxId(this.activeInputIndex)) + byte[](OpOutpointIndex(this.activeInputIndex) as byte[4]) + byte[](1 as byte[8]) + byte[](output_index as byte[4]) + byte[](tx.outputs[output_index].value as byte[8]) + byte[](0x0000) + byte[]((tx.outputs[output_index].scriptPubKey.length - 2) as byte[8]) + tx.outputs[output_index].scriptPubKey.slice(2, tx.outputs[output_index].scriptPubKey.length), byte[](0x436f76656e616e744944)) == OpOutputCovenantId(output_index));
+        return OpOutputCovenantId(output_index);
+    }
+
+    function require_funding_signed_all() {
+        require(tx.inputs.length <= MAX_TRADE_INPUTS);
+        byte[32] curve_id = OpInputCovenantId(this.activeInputIndex);
+        for (i, 0, tx.inputs.length, MAX_TRADE_INPUTS) {
+            byte[32] id = OpInputCovenantId(i);
+            if (id != curve_id && id != tokenCovenantId) {
+                byte[] spk = tx.inputs[i].scriptPubKey;
+                require(spk.length == 36);
+                require(spk.slice(0, 3) == byte[](0x000020));
+                require(spk.slice(35, 36) == byte[](0xac));
+                require(OpTxInputScriptSigLen(i) == 66);
+                require(OpTxInputScriptSigSubstr(i, 0, 1) == byte[](0x41));
+                require(OpTxInputScriptSigSubstr(i, 65, 66) == byte[](0x01));
+            }
+        }
+    }
+
+    // Graduation is terminal: the curve is the only input with its id, and
+    // no output carries it.
+    function end_curve() {
+        byte[32] curve_id = OpInputCovenantId(this.activeInputIndex);
+        require(OpCovInputCount(curve_id) == 1);
+        require(OpCovOutputCount(curve_id) == 0);
+    }
+
+    // Every entry that spends the reserve reads it here, so the marker check
+    // covers buy, sell, and buy_graduate. The reserve's KAS is the Covenant
+    // Deposit and its guard is zero from activation on: a look-alike cell of
+    // the same amount that differs in either is not the reserve.
+    function read_curve_token(int token_input, int input_count) : Kcc20Cell {
+        require(marker == OpInputCovenantId(this.activeInputIndex));
+        require(tokenCovenantId != ZERO_ID);
+        require(OpInputCovenantId(token_input) == tokenCovenantId);
+        require(OpCovInputCount(tokenCovenantId) == input_count);
+        require(tx.inputs[token_input].value == GUARANTEE_COVENANT_DEPOSIT);
+        Kcc20Cell cell = readInputStateWithTemplate(token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        require(cell.token_template == tokenTemplate);
+        require(cell.owner == OpInputCovenantId(this.activeInputIndex));
+        require(cell.owner_scheme == OWNER_COVENANT);
+        require(cell.borrow_scheme == BORROW_OFF);
+        require(cell.borrow_guard == ZERO_ID);
+        require(cell.extension_commitment == ZERO_ID);
+        require(cell.amount > 0);
+        require(cell.amount == curveSupply - sold + poolSupply);
+        return cell;
+    }
+
+    function pool_birth(int pool_kas, byte[] pool_prefix, byte[] pool_suffix) {
+        int units = pool_kas / KAS_SCALE;
+        require(units >= MIN_KAS);
+        require(tx.outputs[0].value == GUARANTEE_CARRIER + pool_kas);
+        require_genesis(0);
+        validateOutputStateWithTemplate(0, PoolState {
+            tokenTemplate: tokenTemplate,
+            tokenPrefixLen: tokenPrefixLen,
+            tokenSuffixLen: tokenSuffixLen,
+            treasury: treasury,
+            extension: ZERO_ID,
+            totalFeeBps: GUARANTEE_SWAP_FEE_BPS,
+            treasuryFeeBps: GUARANTEE_TREASURY_FEE_BPS,
+            bps: GUARANTEE_BPS,
+            kasScale: KAS_SCALE,
+            tokenScale: GUARANTEE_TOKEN_SCALE,
+            minKas: MIN_KAS,
+            minToken: MIN_TOKEN,
+            carrier: GUARANTEE_CARRIER,
+            payoutMin: GUARANTEE_CARRIER,
+            accrued: 0,
+            kasUnits: units,
+            kasDust: pool_kas % KAS_SCALE,
+            tokenCovenantId: tokenCovenantId,
+            tokenReserve: poolSupply,
+            sellFeeStartBps: sellFeeStartBps,
+            fadeDaa: fadeDaa,
+            birthDaa: 0,
+            fadeElapsed: 0
+        }, pool_prefix, pool_suffix, POOL_TEMPLATE);
+    }
+
+    function pay_treasury(int output_index, int amount) {
+        byte[37] treasury_script = new ScriptPubKeyP2SH(treasury);
+        require(tx.outputs[output_index].scriptPubKey == byte[](treasury_script));
+        require(tx.outputs[output_index].value == amount);
+    }
+
+    // A buyer who already holds the token merges the buy into that holding:
+    // the holding is a second token input, and the buyer's one cell carries
+    // both amounts on the holding's KAS, so the Covenant Deposit is posted once
+    // per token per wallet. A holding counts when it carries at least half the
+    // deposit on the reserve cell. Without a holding (`holding_input` < 0) the
+    // new cell carries exactly that deposit. Returns the cell's KAS.
+    function buyer_cell_value(int holding_input, int token_input) : int {
+        int value = tx.inputs[token_input].value;
+        if (holding_input >= 0) {
+            require(2 * tx.inputs[holding_input].value >= value);
+            value = tx.inputs[holding_input].value;
+        }
+        return value;
+    }
+
+    function held_amount(int holding_input, int token_input, byte[32] owner) : int {
+        int held = 0;
+        if (holding_input >= 0) {
+            require(holding_input != token_input);
+            require(OpInputCovenantId(holding_input) == tokenCovenantId);
+            Kcc20Cell holding = readInputStateWithTemplate(holding_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+            require(holding.token_template == tokenTemplate);
+            require(holding.owner == owner);
+            require(holding.owner_scheme == OWNER_P2PK);
+            require(holding.borrow_scheme == BORROW_OFF);
+            held = holding.amount;
+            // KCC-20 checks the signature and does not check the sighash byte.
+            // Wire SIGHASH_ALL is 0x01. docs/kaspa-reference/rusty-kaspa/sighash.md
+            // (rusty-kaspa v2.1.0 `01b532e8`).
+            require(OpTxInputScriptSigLen(holding_input) > 66);
+            require(OpTxInputScriptSigSubstr(holding_input, 0, 1) == byte[](0x41));
+            require(OpTxInputScriptSigSubstr(holding_input, 65, 66) == byte[](0x01));
+        }
+        return held;
+    }
+
+    entry buy(int delta, int min_out, byte[32] buyer, int token_input, int holding_input, Kcc20Cell buyer_token, Kcc20Cell curve_token) {
+        require_funding_signed_all();
+        require(phase == PHASE_TRADING);
+        require(whole_tokens(delta) > 0);
+        // The last token is only sold by buy_graduate, which opens the pool.
+        require(sold + delta < curveSupply);
+        require(curveSupply - sold > curveSupply / END_ZONE_DIVISOR);
+        require(delta >= min_out);
+        int cost = curve_cost_ceil(sold, delta);
+        int in_value = tx.inputs[this.activeInputIndex].value;
+        require(tx.outputs[0].value == in_value + cost);
+        require(gradTreasury == 0);
+        require(gradPool == 0);
+        require(poolSeed > 0);
+        int token_inputs = 1;
+        if (holding_input >= 0) {
+            token_inputs = 2;
+        }
+        Kcc20Cell token_in = read_curve_token(token_input, token_inputs);
+        require(buyer_token.amount == delta + held_amount(holding_input, token_input, buyer));
+        require(buyer_token.owner == buyer);
+        require(buyer_token.owner_scheme == OWNER_P2PK);
+        require(buyer_token.borrow_scheme == BORROW_OFF);
+        require(buyer_token.borrow_guard == token_in.borrow_guard);
+        require(buyer_token.extension_commitment == ZERO_ID);
+        require(curve_token.amount == token_in.amount - delta);
+        require(curve_token.owner == OpInputCovenantId(this.activeInputIndex));
+        require(curve_token.owner_scheme == OWNER_COVENANT);
+        require(curve_token.borrow_scheme == BORROW_OFF);
+        require(curve_token.borrow_guard == token_in.borrow_guard);
+        require(curve_token.extension_commitment == ZERO_ID);
+        require(tx.outputs[1].value == buyer_cell_value(holding_input, token_input));
+        require(tx.outputs[2].value == tx.inputs[token_input].value);
+        require(OpOutputCovenantId(1) == tokenCovenantId);
+        require(OpOutputCovenantId(2) == tokenCovenantId);
+        require(OpCovOutputCount(tokenCovenantId) == 2);
+        require(buyer_token.token_template == tokenTemplate);
+        validateOutputStateWithInputTemplate(1, buyer_token, token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        require(curve_token.token_template == tokenTemplate);
+        validateOutputStateWithInputTemplate(2, curve_token, token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        require_single_curve(0);
+        continue_curve(0, PHASE_TRADING, sold + delta, 0, 0);
+    }
+
+    entry sell(int delta, int token_input, int user_input, Kcc20Cell curve_token, Kcc20Cell returned_token) {
+        require(phase == PHASE_TRADING);
+        require(gradTreasury == 0);
+        require(gradPool == 0);
+        require(whole_tokens(delta) > 0);
+        require(delta <= sold);
+        require(curveSupply - sold > curveSupply / END_ZONE_DIVISOR);
+        require(user_input != token_input);
+        int payout = curve_cost_floor(sold - delta, delta);
+        int in_value = tx.inputs[this.activeInputIndex].value;
+        require(in_value - 2 * GUARANTEE_CARRIER - payout >= MIN_RESERVE);
+        require(tx.outputs[0].value == in_value - payout);
+        // The reserve cell is pinned. The second token input is the seller's
+        // own cell of at least `delta`. A donated cell owned by the curve is
+        // not that deposit, and a third token input fails the count.
+        Kcc20Cell token_in = read_curve_token(token_input, 2);
+        Kcc20Cell user_token = readInputStateWithTemplate(user_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        require(user_token.token_template == tokenTemplate);
+        require(OpInputCovenantId(user_input) == tokenCovenantId);
+        require(user_token.owner_scheme == OWNER_P2PK);
+        require(user_token.borrow_scheme == BORROW_OFF);
+        require(user_token.extension_commitment == ZERO_ID);
+        require(user_token.borrow_guard == token_in.borrow_guard);
+        require(user_token.amount >= delta);
+        int returned = user_token.amount - delta;
+        // The owner's witness is the first push of transfer_delegator: canonical
+        // OP_DATA_65 and a 65-byte Schnorr signature. The last byte is the
+        // sighash. Wire SIGHASH_ALL is 0x01. KCC-20 checks the signature and
+        // does not check this byte. docs/kaspa-reference/rusty-kaspa/sighash.md
+        // (rusty-kaspa 01b532e8); docs/kaspa-reference/silverscript/README.md.
+        require(OpTxInputScriptSigSubstr(user_input, 0, 1) == byte[](0x41));
+        require(OpTxInputScriptSigSubstr(user_input, 65, 66) == byte[](0x01));
+        // The payout goes to the seller's own key, whoever relays the spend.
+        require(tx.outputs[2].scriptPubKey == byte[](new ScriptPubKeyP2PK(pubkey(user_token.owner))));
+        // The network fee comes from the payout, at most the slip fee cap.
+        // The seller's SIGHASH_ALL signature fixes every output amount.
+        // docs/kaspa-reference/rusty-kaspa/mass-and-fees.md (rusty-kaspa 01b532e8);
+        // docs/kaspa-reference/silverscript/cheat-sheet.md (`require` is the assert).
+        if (returned == 0) {
+            require(returned_token.amount == 0);
+            // A full sell closes the seller's cell. Its carrier returns on the
+            // payout, so the fee may come from that combined amount. There is
+            // no fourth output, so the slack can only be the fee.
+            int paid = payout + tx.inputs[user_input].value;
+            require(tx.outputs[2].value <= paid);
+            require(tx.outputs[2].value >= paid - GUARANTEE_SLIP_FEE_CAP);
+            require(tx.outputs.length == 3);
+            require(OpCovOutputCount(tokenCovenantId) == 1);
+        } else {
+            // A partial sell keeps that carrier on the remainder cell and takes
+            // the fee from the payout only. The reserve leader authorizes both
+            // token outputs and the seller authorizes none: KCC-20 transfer
+            // (pin c8a0871) requires that, and this script cannot see the
+            // leader's next-state list. docs/kaspa-reference/security/double-satisfaction.md.
+            require(tx.outputs[2].value <= payout);
+            require(tx.outputs[2].value >= payout - GUARANTEE_SLIP_FEE_CAP);
+            require(tx.outputs.length == 4);
+            require(tx.outputs[3].value == tx.inputs[user_input].value);
+            require(OpOutputCovenantId(3) == tokenCovenantId);
+            require(returned_token.token_template == tokenTemplate);
+            require(returned_token.amount == returned);
+            require(returned_token.owner == user_token.owner);
+            require(returned_token.owner_scheme == OWNER_P2PK);
+            require(returned_token.borrow_scheme == BORROW_OFF);
+            require(returned_token.borrow_guard == token_in.borrow_guard);
+            require(returned_token.extension_commitment == ZERO_ID);
+            validateOutputStateWithInputTemplate(3, returned_token, user_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+            require(OpCovOutputCount(tokenCovenantId) == 2);
+            require(OpAuthOutputCount(token_input) == 2);
+            require(OpAuthOutputCount(user_input) == 0);
+        }
+        require(curve_token.amount == token_in.amount + delta);
+        require(curve_token.owner == OpInputCovenantId(this.activeInputIndex));
+        require(curve_token.owner_scheme == OWNER_COVENANT);
+        require(curve_token.borrow_scheme == BORROW_OFF);
+        require(curve_token.borrow_guard == token_in.borrow_guard);
+        require(curve_token.extension_commitment == ZERO_ID);
+        require(tx.outputs[1].value == tx.inputs[token_input].value);
+        require(OpOutputCovenantId(1) == tokenCovenantId);
+        require(curve_token.token_template == tokenTemplate);
+        validateOutputStateWithInputTemplate(1, curve_token, token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        require_single_curve(0);
+        continue_curve(0, PHASE_TRADING, sold - delta, 0, 0);
+    }
+
+    // Buys every curve token left and opens the pool in the same
+    // transaction. Outputs: 0 pool, 1 Treasury fee, 2 pool token cell,
+    // 3 creator's curve deposit, 4 buyer's token cell, then the buyer's change.
+    entry buy_graduate(byte[32] buyer, int token_input, int holding_input, Kcc20Cell buyer_token, byte[] pool_prefix, byte[] pool_suffix, Kcc20Cell pool_token) {
+        require_funding_signed_all();
+        require(phase == PHASE_TRADING);
+        require(gradTreasury == 0);
+        require(gradPool == 0);
+        require(poolSeed > 0);
+        int delta = curveSupply - sold;
+        require(whole_tokens(delta) > 0);
+        int to_treasury = 0;
+        int seeded = 0;
+        {
+            int cost = curve_cost_ceil(sold, delta);
+            int raised = tx.inputs[this.activeInputIndex].value + cost - 2 * GUARANTEE_CARRIER;
+            int N = whole_tokens(curveSupply + poolSupply);
+            int S = whole_tokens(curveSupply);
+            int den = 8 * N;
+            int nominal = mul_div(p0, 5 * S, den, 0);
+            to_treasury = nominal - poolSeed;
+            seeded = poolSeed;
+            require(raised >= seeded);
+            if (to_treasury > raised - seeded) {
+                to_treasury = raised - seeded;
+            }
+            require(to_treasury >= 0);
+            seeded = raised - to_treasury;
+            require(seeded / KAS_SCALE >= MIN_KAS);
+            int priced = (poolSeed / KAS_SCALE) * KAS_SCALE;
+            require(priced * (GUARANTEE_CURVE_SHARE + GUARANTEE_POOL_SHARE) >= p0 * GUARANTEE_POOL_SHARE);
+        }
+        int treasury_out = to_treasury;
+        if (treasury_out < TREASURY_OUT_MIN) {
+            treasury_out = TREASURY_OUT_MIN;
+        }
+        pay_treasury(1, treasury_out);
+        require(tx.outputs[3].scriptPubKey == byte[](new ScriptPubKeyP2PK(pubkey(creator))));
+        require(tx.outputs[3].value == GUARANTEE_CARRIER);
+        require(OpOutputCovenantId(3) == ZERO_ID);
+        pool_birth(seeded, pool_prefix, pool_suffix);
+        int token_inputs = 1;
+        if (holding_input >= 0) {
+            token_inputs = 2;
+        }
+        Kcc20Cell token_in = read_curve_token(token_input, token_inputs);
+        require(token_in.amount - delta == poolSupply);
+        require(pool_token.amount == poolSupply);
+        require(pool_token.owner == OpOutputCovenantId(0));
+        require(pool_token.owner_scheme == OWNER_COVENANT);
+        require(pool_token.borrow_scheme == BORROW_OFF);
+        require(pool_token.borrow_guard == token_in.borrow_guard);
+        require(pool_token.extension_commitment == ZERO_ID);
+        require(tx.outputs[2].value == tx.inputs[token_input].value);
+        require(OpOutputCovenantId(2) == tokenCovenantId);
+        require(buyer_token.amount == delta + held_amount(holding_input, token_input, buyer));
+        require(buyer_token.owner == buyer);
+        require(buyer_token.owner_scheme == OWNER_P2PK);
+        require(buyer_token.borrow_scheme == BORROW_OFF);
+        require(buyer_token.borrow_guard == token_in.borrow_guard);
+        require(buyer_token.extension_commitment == ZERO_ID);
+        require(tx.outputs[4].value == buyer_cell_value(holding_input, token_input));
+        require(OpOutputCovenantId(4) == tokenCovenantId);
+        require(OpCovOutputCount(tokenCovenantId) == 2);
+        require(pool_token.token_template == tokenTemplate);
+        validateOutputStateWithInputTemplate(2, pool_token, token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        require(buyer_token.token_template == tokenTemplate);
+        validateOutputStateWithInputTemplate(4, buyer_token, token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        end_curve();
+    }
+}

@@ -1,0 +1,122 @@
+{
+  "compiler": {
+    "name": "silverc",
+    "silverscriptTag": "v1.0.0",
+    "silverscriptCommit": "3ed973335b59269293564805cc2c58a14595ec03",
+    "rust": "1.94.1",
+    "artifactCompilerVersionField": "0.1.0",
+    "notes": "The artifact compiler_version field is the COMPILER_VERSION constant in silverscript-lang at this commit, not the git tag. rusty-kaspa for silverc is the v1.0.0 lockfile pin a41a333b08848f41bf737b72592e463a6011b8ac (silverscript issue 256)."
+  },
+  "kcc20": {
+    "repository": "https://github.com/argent-lang/kcc20-reference",
+    "commit": "c8a087117735a1f87c5c6d115fcddeaf2562c784",
+    "argentCommit": "9a9f4b107116d0b259fae629f200fa3b663e7e9d",
+    "licenseDeclaredInCargoToml": "ISC",
+    "templateHashBlake3": "9703112ee6e3555107cd168858992b77d3b74f655205b2b463b1f9ec2ec73cf7",
+    "templateHashBlake2b256": "d20b0caa84481a0c1b5da598431d42eab1d6b9e9e12145b87606d668b6e4c9fc",
+    "bytecodeLength": 4031,
+    "stateSpan": {
+      "offset": 1,
+      "len": 145
+    }
+  },
+  "templates": {
+    "LinearCurve": {
+      "file": "contracts/katon/curve.sil",
+      "contract": "LinearCurve",
+      "templateHash": "e72520a9865897e9442a44d119877dd0ec6d2824a073f6cd21733f3d0b0bb8ed",
+      "bytecodeLength": 9017,
+      "note": "Mainnet launch-term base, with placeholder Treasury inbox and peg id."
+    },
+    "LinearCurveTestnet": {
+      "file": "contracts/katon/curve.testnet.sil",
+      "contract": "LinearCurve",
+      "templateHash": "93f89446c179554f19a4bce3d7c774179d11b36fa364d113fbc4e8cf8818b4d5",
+      "bytecodeLength": 9015,
+      "note": "Testnet-10 launch-term base, still with placeholder Treasury inbox and peg id."
+    },
+    "LinearCurveTestnetLive": {
+      "file": "contracts/katon/curve.testnet.sil",
+      "contract": "LinearCurve",
+      "templateHash": "f33ba8959ddffbdb7a1570cb1c2b40d725afd38c338fabd8e8dafdf39a3e8a17",
+      "bytecodeLength": 9015,
+      "note": "Testnet-10 base with the live Treasury inbox script hash and peg covenant id substituted."
+    },
+    "CurveCollect": {
+      "file": "contracts/katon/curve_collect.sil",
+      "contract": "CurveCollect",
+      "templateHash": "2dbc973e99a71c95b54d214074319782219f12bd75be9b7ec8d65f9102905721",
+      "bytecodeLength": 5664
+    },
+    "CurveFund": {
+      "file": "contracts/katon/curve_fund.sil",
+      "contract": "CurveFund",
+      "templateHash": "e0b6c4445a6f610bffb0af3ab437a098b3497660546b220ecf2d1d428227b13e",
+      "bytecodeLength": 11850
+    },
+    "CurveAbsorb": {
+      "file": "contracts/katon/curve_absorb.sil",
+      "contract": "CurveAbsorb",
+      "templateHash": "4000dd0a124c870a193adcbe26e0ef7f7c7cf940ac02846e64ce03382c277a1e",
+      "bytecodeLength": 12464
+    },
+    "CurveTrade": {
+      "file": "contracts/katon/curve_trade.sil",
+      "contract": "CurveTrade",
+      "templateHash": "d390334967158872ce1bbff654e5ec61ed92558525a452c14414868afa6ef095",
+      "bytecodeLength": 22505
+    },
+    "OpeningShard": {
+      "file": "contracts/katon/opening_shard.sil",
+      "contract": "OpeningShard",
+      "templateHash": "58dec4afca3329b6a246f34aa8ed457566ca73adf71825946c6b4df111d7f62c",
+      "bytecodeLength": 24374
+    },
+    "OrderSlip": {
+      "file": "contracts/katon/order_slip.sil",
+      "contract": "OrderSlip",
+      "templateHash": "b0a8c1fecf96c6980eba832212201aa98918f9654d981848e3c220ce089905ae",
+      "bytecodeLength": 2413
+    },
+    "ForgePool": {
+      "file": "contracts/katon/pool.sil",
+      "contract": "KatonPool",
+      "templateHash": "dffd57a3371a4b14a0275b200ba7bbf072c6b536f861f20fdbf50a007a65955a",
+      "bytecodeLength": 12904,
+      "note": "The compiled contract identifier is KatonPool. The on-chain template hash is unchanged; the name is not part of the redeem script."
+    },
+    "PegCell": {
+      "file": "contracts/katon/peg.sil",
+      "contract": "PegCell",
+      "templateHash": "bc4cbc3362e9861938dcc2581fafa1de77bc6ee55b06c4fa053fcb434e078203",
+      "bytecodeLength": 1543
+    }
+  },
+  "testnet10": {
+    "network": "kaspa-testnet-10",
+    "publicRestUrl": "https://api-tn10.kaspa.org",
+    "publicWrpcJsonUrl": "wss://vector-10.kaspa.green/kaspa/testnet-10/wrpc/json",
+    "treasuryControllerCovenantId": "6d063283f44e81cf43fa76d79066dd71de5bb12d65313fbf6f744eeeb48e6440",
+    "treasuryInboxScriptHash": "653e85e768679f14fec81fbdb9b3703e2fa68f47cd36326562d46c7aa53cc52f",
+    "treasuryInboxScriptPubKey": "aa20653e85e768679f14fec81fbdb9b3703e2fa68f47cd36326562d46c7aa53cc52f87",
+    "treasuryInboxAddress": "kaspatest:ppjnap08dpne7987eq0mmwdnwqlzlf50glxnvvn9vt2xc7498nzj7wjwx9lv8",
+    "pegCovenantId": "72f9a3aa819e170a9163e255fa82c91d8606b7678973b3615a5bde3f3053139b",
+    "pegPublicKey": "31e216426e0640b45f98dbc1b63aa162b5c3689601a5f7937e694eaa7a1e9b34",
+    "placeholderTreasuryInboxHash": "7d8db60ad28d161f68d3e9a513535e828df0426181f9724881fd0f23d61971eb",
+    "placeholderPegCovenantId": "5050505050505050505050505050505050505050505050505050505050505050",
+    "example": {
+      "symbol": "CRANBERRY",
+      "tokenCovenantId": "945b30697639044b64e6bf1848c702d5a32cb74a25a214126c4931c92d72dabe",
+      "curveCovenantId": "07985cfb83f36c833adbb31db330d724c79093dd502518ec660c0f164f0338bc",
+      "poolCovenantId": "24584c90c9b62805a8f23eb947e684cd552d8663ecab00387c7dd0866b87599a",
+      "genesisTxId": "f8cf75aa6d2930ef130405f3ae72b399488c7f7278ae4875f902eaf5ee251797",
+      "activationTxId": "472cbdb6bb99671eec5bdb7632bd0b86c1206c65af0e00026f61556edeab3757",
+      "collectTxId": "2e92c0df531c1d4bcc1faba6959429ed19ea506603496ab080073423f9b3a97c",
+      "fundTxId": "96bc1354c6f4da5305a1353d50d8a089a68097ed0ae29e344341b02b79b86705",
+      "absorbTxId": "27e9b3ac57e1309951562d4c8dd7808326e062edddf01e02afe42e9ebad6e7eb",
+      "tradeTxId": "f3ffe061ace229534d8036f0b175ca22eb769c8178c68fe7c3f5df92a4068c5e",
+      "poolTxId": "4daba716e5ae48ad92b770b5740dbcc5dc20e8cacd6749cc0c68ecf094ce4b0e",
+      "shardCountTxId": "808bc9d3d8abe9321e1ec80525f0efa1bf3b2daa63975d3de9998589306e28ea"
+    }
+  }
+}

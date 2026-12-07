@@ -1,0 +1,523 @@
+pragma silverscript ^0.1.0;
+
+// Ownerless constant-product pool. Entrypoints are swap_kas_for_token,
+// swap_token_for_kas, and harvest. There is no admin, withdraw, or upgrade.
+//
+// Sells pay a fee that fades from sellFeeStartBps to totalFeeBps over fadeDaa
+// DAA-score units after graduation. A script cannot read the clock. It can
+// read the DAA score at which consensus accepted this pool UTXO, and every
+// entry takes `age`, proven by a relative lock on this input. The first spend
+// reads birthDaa off the graduation UTXO, so it waits for the graduation to be
+// accepted. A spend claiming age 0 carries fadeElapsed forward without reading
+// the score. A spend claiming age proves `accepted - birthDaa + age` elapsed
+// since graduation and keeps the largest value seen in fadeElapsed. The
+// mempool reports an unaccepted parent's score as -1, so a swap chained on an
+// unconfirmed pool output must claim age 0 and pays the fee at the last
+// recorded fade; mempool and block validation then agree. A caller can
+// under-claim only the current age, which keeps this one fee higher; the next
+// spend counts that time again.
+//
+// Swaps are priced on the exact sompi reserve, `kasUnits * kasScale + kasDust`
+// (kasScale is 1 sompi), so the fee is a true percentage with no minimum and
+// no rounding loss beyond one sompi or one token. Each swap output is the
+// floor of the constant-product amount, checked with token-unit denominators,
+// so `(x + dx)(y - dy) >= xy` and `(x - dx)(y + dy) >= xy` hold exactly
+// without forming the product. mul_div reads b in 10-bit digits, top first,
+// as opening_shard.sil does, and is exact for any divisor under 2^52.
+
+contract KatonPool(
+    byte[32] initTokenTemplate,
+    int initTokenPrefixLen,
+    int initTokenSuffixLen,
+    byte[32] initTreasury,
+    byte[32] initExtension,
+    int initTotalFeeBps,
+    int initTreasuryFeeBps,
+    int initBps,
+    int initKasScale,
+    int initTokenScale,
+    int initMinKas,
+    int initMinToken,
+    int initCarrier,
+    int initPayoutMin,
+    int initAccrued,
+    int initKasUnits,
+    int initKasDust,
+    byte[32] initTokenCovenantId,
+    int initTokenReserve,
+    int initSellFeeStartBps,
+    int initFadeDaa,
+    int initBirthDaa,
+    int initFadeElapsed
+) {
+    // mul_div reads b in MULDIV_DIGITS digits of 10 bits, top first, and is
+    // exact for any divisor under 2^52.
+    int constant MULDIV_RADIX = 1024;
+    int constant MULDIV_TOP_PLACE = 1152921504606846976;
+    int constant MULDIV_DIGITS = 7;
+    int constant MULDIV_DIVISOR_LIMIT = 4503599627370496;
+    int constant MAX_TRADE_INPUTS = 12;
+    // The most network fee a seller may pay from kas_out: the slip fee cap,
+    // fairLaunch.slips.settleFeeCapSompi (the tx-builder parity test locks it).
+    int constant SELL_FEE_CAP = 10000000;
+    // On top of SELL_FEE_CAP, a seller may pay partner fees from kas_out, at
+    // most PARTNER_FEE_BPS of it in total, rounded down.
+    int constant PARTNER_FEE_BPS = 300;
+    int constant PARTNER_FEE_DENOMINATOR = 10000;
+    byte constant OWNER_P2PK = 0x00;
+    byte constant OWNER_COVENANT = 0x04;
+    byte constant BORROW_OFF = 0x00;
+
+    byte[32] tokenTemplate = initTokenTemplate;
+    int tokenPrefixLen = initTokenPrefixLen;
+    int tokenSuffixLen = initTokenSuffixLen;
+    byte[32] treasury = initTreasury;
+    byte[32] extension = initExtension;
+    int totalFeeBps = initTotalFeeBps;
+    int treasuryFeeBps = initTreasuryFeeBps;
+    int bps = initBps;
+    int kasScale = initKasScale;
+    int tokenScale = initTokenScale;
+    int minKas = initMinKas;
+    int minToken = initMinToken;
+    int carrier = initCarrier;
+    int payoutMin = initPayoutMin;
+    int accrued = initAccrued;
+    int kasUnits = initKasUnits;
+    int kasDust = initKasDust;
+    byte[32] tokenCovenantId = initTokenCovenantId;
+    int tokenReserve = initTokenReserve;
+    int sellFeeStartBps = initSellFeeStartBps;
+    int fadeDaa = initFadeDaa;
+    int birthDaa = initBirthDaa;
+    int fadeElapsed = initFadeElapsed;
+
+    struct Kcc20Cell {
+        byte[32] token_template;
+        int amount;
+        byte[32] owner;
+        byte owner_scheme;
+        byte borrow_scheme;
+        byte[32] borrow_guard;
+        byte[32] extension_commitment;
+    }
+
+    // floor or ceil of a * b / d. Reads b in 10-bit digits, top first, as
+    // opening_shard.sil does; exact for any divisor under 2^52.
+    function mul_div(int a, int b, int d, int up) : int {
+        require(a >= 0);
+        require(b >= 0);
+        require(d > 0);
+        require(d < MULDIV_DIVISOR_LIMIT);
+        int r = a % d;
+        int quotient = 0;
+        int rest = 0;
+        int place = MULDIV_TOP_PLACE;
+        for (i, 0, MULDIV_DIGITS, MULDIV_DIGITS) {
+            int shifted = rest * MULDIV_RADIX;
+            int next = shifted % d + r * ((b / place) % MULDIV_RADIX);
+            quotient = quotient * MULDIV_RADIX + shifted / d + next / d;
+            rest = next % d;
+            place = place / MULDIV_RADIX;
+        }
+        int result = (a / d) * b + quotient;
+        if (up == 1 && rest > 0) {
+            result = result + 1;
+        }
+        return result;
+    }
+
+    function mul_div_floor(int a, int b, int d) : int {
+        return mul_div(a, b, d, 0);
+    }
+
+    function mul_div_ceil(int a, int b, int d) : int {
+        return mul_div(a, b, d, 1);
+    }
+
+    // Kaspa lets one covenant input authorize several outputs with its id,
+    // and KCC-20 releases a covenant-owned cell to any input carrying that id.
+    // Exactly one pool input and one bound pool output, at index 0.
+    function require_single_pool() {
+        byte[32] pool_id = OpInputCovenantId(this.activeInputIndex);
+        require(OpCovInputCount(pool_id) == 1);
+        require(OpCovOutputCount(pool_id) == 1);
+        require(OpOutputCovenantId(0) == pool_id);
+    }
+
+    // Zero until the first spend, whose input is the graduation UTXO. A node's
+    // mempool reports an unaccepted output's DAA score as -1, so the first
+    // spend waits for the graduation to be accepted.
+    function birth_daa() : int {
+        int birth = birthDaa;
+        if (birth == 0) {
+            birth = OpTxInputDaaScore(this.activeInputIndex);
+            require(birth > 0);
+        }
+        return birth;
+    }
+
+    // Swaps chain on unaccepted pool outputs, and a node validates the same
+    // bytes in its mempool (DAA score -1) and again in a block (the accepting
+    // block's score). Only a spend that claims age reads the score, and it
+    // needs an accepted input; a spend that claims none carries the recorded
+    // fade forward, which both validations agree on.
+    function advance_fade(int age) : int {
+        require(age >= 0);
+        require(this.ageDaa >= age);
+        int birth = birth_daa();
+        int next = fadeElapsed;
+        if (age > 0) {
+            int accepted = OpTxInputDaaScore(this.activeInputIndex);
+            require(accepted >= birth);
+            next = accepted - birth + age;
+            if (next < fadeElapsed) {
+                next = fadeElapsed;
+            }
+        }
+        if (next > fadeDaa) {
+            next = fadeDaa;
+        }
+        return next;
+    }
+
+    function sell_fee_bps(int elapsed) : int {
+        int extra = 0;
+        if (elapsed < fadeDaa) {
+            extra = mul_div_ceil(sellFeeStartBps - totalFeeBps, fadeDaa - elapsed, fadeDaa);
+        }
+        return totalFeeBps + extra;
+    }
+
+    function continue_pool(int next_units, int next_dust, int next_accrued, int next_reserve, int next_elapsed) {
+        require_single_pool();
+        require(next_units > 0);
+        require(next_dust >= 0);
+        require(next_dust < kasScale);
+        require(next_reserve > 0);
+        require(next_reserve % tokenScale == 0);
+        validateOutputState(0, State {
+            tokenTemplate: tokenTemplate,
+            tokenPrefixLen: tokenPrefixLen,
+            tokenSuffixLen: tokenSuffixLen,
+            treasury: treasury,
+            extension: extension,
+            totalFeeBps: totalFeeBps,
+            treasuryFeeBps: treasuryFeeBps,
+            bps: bps,
+            kasScale: kasScale,
+            tokenScale: tokenScale,
+            minKas: minKas,
+            minToken: minToken,
+            carrier: carrier,
+            payoutMin: payoutMin,
+            accrued: next_accrued,
+            kasUnits: next_units,
+            kasDust: next_dust,
+            tokenCovenantId: tokenCovenantId,
+            tokenReserve: next_reserve,
+            sellFeeStartBps: sellFeeStartBps,
+            fadeDaa: fadeDaa,
+            birthDaa: birth_daa(),
+            fadeElapsed: next_elapsed
+        });
+    }
+
+    function read_pool_token(int token_input, int input_count) : Kcc20Cell {
+        byte[32] zero = byte[32](0x0000000000000000000000000000000000000000000000000000000000000000);
+        require(tokenCovenantId != zero);
+        require(OpInputCovenantId(token_input) == tokenCovenantId);
+        require(OpCovInputCount(tokenCovenantId) == input_count);
+        Kcc20Cell cell = readInputStateWithTemplate(token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        require(cell.token_template == tokenTemplate);
+        require(cell.owner == OpInputCovenantId(this.activeInputIndex));
+        require(cell.owner_scheme == OWNER_COVENANT);
+        require(cell.borrow_scheme == BORROW_OFF);
+        require(cell.extension_commitment == extension);
+        require(cell.amount == tokenReserve);
+        require(cell.amount > 0);
+        require(cell.amount % tokenScale == 0);
+        return cell;
+    }
+
+    // A P2PK spend whose witness is one 65-byte push ending in SIGHASH_ALL
+    // (0x01): whoever signs it commits to every output.
+    function require_p2pk_signed_all(int i) {
+        byte[] spk = tx.inputs[i].scriptPubKey;
+        require(spk.length == 36);
+        require(spk.slice(0, 3) == byte[](0x000020));
+        require(spk.slice(35, 36) == byte[](0xac));
+        require(OpTxInputScriptSigLen(i) == 66);
+        require(OpTxInputScriptSigSubstr(i, 0, 1) == byte[](0x41));
+        require(OpTxInputScriptSigSubstr(i, 65, 66) == byte[](0x01));
+    }
+
+    // The buyer is a plain argument, so only the funding signatures bind who
+    // gets the tokens. Every input other than the pool and the token reserve
+    // must be a P2PK spend signed SIGHASH_ALL.
+    function require_funding_signed_all() {
+        require(tx.inputs.length <= MAX_TRADE_INPUTS);
+        byte[32] pool_id = OpInputCovenantId(this.activeInputIndex);
+        for (i, 0, tx.inputs.length, MAX_TRADE_INPUTS) {
+            byte[32] id = OpInputCovenantId(i);
+            if (id != pool_id && id != tokenCovenantId) {
+                require_p2pk_signed_all(i);
+            }
+        }
+    }
+
+    // A P2PK token owner's `transfer_delegator` witness is one 65-byte push
+    // (`0x41` || signature || sighash). KCC-20 accepts every consensus sighash,
+    // so the pool requires the last byte to be SIGHASH_ALL (0x01).
+    // docs/kaspa-reference/rusty-kaspa/sighash.md (rusty-kaspa v2.1.0 `01b532e8`).
+    function require_owner_sighash_all(int input) {
+        require(OpTxInputScriptSigLen(input) > 66);
+        require(OpTxInputScriptSigSubstr(input, 0, 1) == byte[](0x41));
+        require(OpTxInputScriptSigSubstr(input, 65, 66) == byte[](0x01));
+    }
+
+    // A buyer who already holds the token merges the swap into that holding:
+    // the holding is a second token input, and the buyer's one cell carries
+    // both amounts on the holding's KAS, so the Covenant Deposit is posted once
+    // per token per wallet. A holding counts when it carries at least half the
+    // deposit on the reserve cell. Without a holding (`holding_input` < 0) the
+    // new cell carries exactly that deposit.
+    function buyer_cell_value(int holding_input, int token_input) : int {
+        int value = tx.inputs[token_input].value;
+        if (holding_input >= 0) {
+            require(2 * tx.inputs[holding_input].value >= value);
+            value = tx.inputs[holding_input].value;
+        }
+        return value;
+    }
+
+    function held_amount(int holding_input, int token_input, byte[32] owner) : int {
+        int held = 0;
+        if (holding_input >= 0) {
+            require(holding_input != token_input);
+            require(OpInputCovenantId(holding_input) == tokenCovenantId);
+            Kcc20Cell holding = readInputStateWithTemplate(holding_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+            require(holding.token_template == tokenTemplate);
+            require(holding.owner == owner);
+            require(holding.owner_scheme == OWNER_P2PK);
+            require(holding.borrow_scheme == BORROW_OFF);
+            held = holding.amount;
+        }
+        return held;
+    }
+
+    entry swap_kas_for_token(int age, int token_input, int holding_input, int min_tokens_out, byte[32] buyer, Kcc20Cell user_token, Kcc20Cell pool_token) {
+        // The funding scan is unrolled to MAX_TRADE_INPUTS. Its frames have to
+        // drop before the swap builds the next pool, or ten inputs pass 80%
+        // of MAX_STACK_SIZE (docs/kaspa-reference/rusty-kaspa/script-engine.md).
+        {
+            require_funding_signed_all();
+            if (holding_input >= 0) {
+                require_owner_sighash_all(holding_input);
+            }
+        }
+        int elapsed = 0;
+        int tokens_out = 0;
+        int next_units = 0;
+        int next_dust = 0;
+        int next_accrued = 0;
+        {
+            elapsed = advance_fade(age);
+            require(tx.outputs[0].value > tx.inputs[this.activeInputIndex].value);
+            int kas_in = tx.outputs[0].value - tx.inputs[this.activeInputIndex].value;
+            int input_value = tx.inputs[this.activeInputIndex].value;
+            require(input_value == carrier + accrued + kasUnits * kasScale + kasDust);
+            int token_inputs = 1;
+            if (holding_input >= 0) {
+                token_inputs = 2;
+            }
+            Kcc20Cell token_in = read_pool_token(token_input, token_inputs);
+            int y = tokenReserve / tokenScale;
+            // The buyer pays the ceiling of the full fee. The pool's own share is
+            // the ceiling of its rate, at most 1 sompi over exact, and the
+            // Treasury takes the rest of that ceiling.
+            int total_fee = mul_div_ceil(kas_in, totalFeeBps, bps);
+            int pool_fee = mul_div_ceil(kas_in, totalFeeBps - treasuryFeeBps, bps);
+            require(pool_fee <= total_fee);
+            int treasury_fee = total_fee - pool_fee;
+            int dx = kas_in - total_fee;
+            require(dx > 0);
+            int tradable = kasUnits * kasScale + kasDust;
+            tokens_out = user_token.amount - held_amount(holding_input, token_input, buyer);
+            require(tokens_out % tokenScale == 0);
+            int dy = tokens_out / tokenScale;
+            require(tokens_out >= min_tokens_out);
+            require(dy > 0);
+            require(y - dy > 0);
+            require(y - dy >= minToken);
+            // dy must be floor(y * dx / (tradable + dx)). Dividing by the sompi
+            // reserve can overflow a script int, so check both bounds with
+            // token-unit denominators instead.
+            require(mul_div_ceil(tradable, dy, y - dy) <= dx);
+            if (y - dy > 1) {
+                require(mul_div_ceil(tradable, dy + 1, y - dy - 1) > dx);
+            }
+            int next_tradable = tradable + dx + pool_fee;
+            next_units = next_tradable / kasScale;
+            next_dust = next_tradable % kasScale;
+            next_accrued = accrued + treasury_fee;
+            require(next_units >= minKas);
+            require(tx.outputs[0].value == carrier + next_accrued + next_units * kasScale + next_dust);
+            require(user_token.owner == buyer);
+            require(user_token.owner_scheme == OWNER_P2PK);
+            require(user_token.borrow_scheme == BORROW_OFF);
+            require(user_token.borrow_guard == token_in.borrow_guard);
+            require(user_token.extension_commitment == extension);
+            require(pool_token.amount == tokenReserve - tokens_out);
+            require(pool_token.owner == OpInputCovenantId(this.activeInputIndex));
+            require(pool_token.owner_scheme == OWNER_COVENANT);
+            require(pool_token.borrow_scheme == BORROW_OFF);
+            require(pool_token.borrow_guard == token_in.borrow_guard);
+            require(pool_token.extension_commitment == extension);
+            require(tx.outputs[1].value == buyer_cell_value(holding_input, token_input));
+            require(tx.outputs[2].value == tx.inputs[token_input].value);
+            require(OpOutputCovenantId(1) == tokenCovenantId);
+            require(OpOutputCovenantId(2) == tokenCovenantId);
+            require(OpCovOutputCount(tokenCovenantId) == 2);
+        }
+        {
+            continue_pool(next_units, next_dust, next_accrued, tokenReserve - tokens_out, elapsed);
+        }
+        {
+            require(user_token.token_template == tokenTemplate);
+            validateOutputStateWithInputTemplate(1, user_token, token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        }
+        {
+            require(pool_token.token_template == tokenTemplate);
+            validateOutputStateWithInputTemplate(2, pool_token, token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        }
+    }
+
+    entry swap_token_for_kas(int age, int token_input, int user_input, int min_kas_out, Kcc20Cell pool_token, Kcc20Cell returned_token) {
+        // The fee ceilings and the seller's cell have to drop before the next
+        // cell is read, or the sell passes 80% of MAX_STACK_SIZE
+        // (docs/kaspa-reference/rusty-kaspa/script-engine.md).
+        require_owner_sighash_all(user_input);
+        int elapsed = advance_fade(age);
+        int input_value = tx.inputs[this.activeInputIndex].value;
+        require(input_value == carrier + accrued + kasUnits * kasScale + kasDust);
+        require(user_input != token_input);
+        int kas_out = 0;
+        int next_units = 0;
+        int next_dust = 0;
+        int next_accrued = 0;
+        byte[32] guard = byte[32](0x0000000000000000000000000000000000000000000000000000000000000000);
+        {
+            Kcc20Cell token_in = read_pool_token(token_input, 2);
+            int y = tokenReserve / tokenScale;
+            require(pool_token.amount > tokenReserve);
+            require(pool_token.amount % tokenScale == 0);
+            int dy = pool_token.amount / tokenScale - y;
+            require(dy > 0);
+            require(y + dy > y);
+            int tradable = kasUnits * kasScale + kasDust;
+            int gross = mul_div_floor(tradable, dy, y + dy);
+            require(gross > 0);
+            require(gross < tradable);
+            int treasury_fee = 0;
+            {
+                // The seller pays the ceiling of the full fee. The pool's own
+                // share is the ceiling of its rate, at most 1 sompi over exact,
+                // and the Treasury takes the rest of that ceiling.
+                int fee_bps = sell_fee_bps(elapsed);
+                require(fee_bps >= treasuryFeeBps);
+                int total_fee = mul_div_ceil(gross, fee_bps, bps);
+                int pool_fee = mul_div_ceil(gross, fee_bps - treasuryFeeBps, bps);
+                require(pool_fee <= total_fee);
+                treasury_fee = total_fee - pool_fee;
+                kas_out = gross - total_fee;
+            }
+            require(kas_out >= min_kas_out);
+            require(kas_out > 0);
+            int removed = kas_out + treasury_fee;
+            int next_tradable = tradable - removed;
+            next_units = next_tradable / kasScale;
+            next_dust = next_tradable % kasScale;
+            require(next_units >= minKas);
+            next_accrued = accrued + treasury_fee;
+            require(tx.outputs[0].value == input_value - kas_out);
+            require(tx.outputs[0].value == carrier + next_accrued + next_units * kasScale + next_dust);
+            // The seller may pay the network fee and partner fees from kas_out,
+            // at most SELL_FEE_CAP plus the floor of PARTNER_FEE_BPS of kas_out.
+            // Outputs 0 to 3 are this sell's, so partner outputs can only follow
+            // them, and the seller's SIGHASH_ALL signature fixes every output.
+            // The floor is split at the denominator so it cannot overflow.
+            require(tx.outputs[1].value <= kas_out);
+            require(tx.outputs[1].value >= kas_out - SELL_FEE_CAP - (kas_out / PARTNER_FEE_DENOMINATOR) * PARTNER_FEE_BPS - ((kas_out % PARTNER_FEE_DENOMINATOR) * PARTNER_FEE_BPS) / PARTNER_FEE_DENOMINATOR);
+            require(pool_token.owner == OpInputCovenantId(this.activeInputIndex));
+            require(pool_token.owner_scheme == OWNER_COVENANT);
+            require(pool_token.borrow_scheme == BORROW_OFF);
+            require(pool_token.borrow_guard == token_in.borrow_guard);
+            require(pool_token.extension_commitment == extension);
+            guard = token_in.borrow_guard;
+        }
+        {
+            Kcc20Cell user_token = readInputStateWithTemplate(user_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+            require(user_token.token_template == tokenTemplate);
+            require(OpInputCovenantId(user_input) == tokenCovenantId);
+            require(user_token.owner_scheme == OWNER_P2PK);
+            require(user_token.borrow_scheme == BORROW_OFF);
+            require(user_token.extension_commitment == extension);
+            require(user_token.borrow_guard == guard);
+            int tokens_sold = pool_token.amount - tokenReserve;
+            require(tokens_sold > 0);
+            require(tokens_sold <= user_token.amount);
+            int returned = user_token.amount - tokens_sold;
+            require(tokens_sold + returned == user_token.amount);
+            // The payout goes to the seller's own key, whoever relays the spend.
+            require(tx.outputs[1].scriptPubKey == byte[](new ScriptPubKeyP2PK(pubkey(user_token.owner))));
+            if (returned > 0) {
+                require(tx.outputs[3].value == tx.inputs[user_input].value);
+                require(OpOutputCovenantId(3) == tokenCovenantId);
+                require(returned_token.token_template == tokenTemplate);
+                require(returned_token.amount == returned);
+                require(returned_token.owner == user_token.owner);
+                require(returned_token.owner_scheme == OWNER_P2PK);
+                require(returned_token.borrow_scheme == BORROW_OFF);
+                require(returned_token.borrow_guard == guard);
+                require(returned_token.extension_commitment == extension);
+                validateOutputStateWithInputTemplate(3, returned_token, user_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+                require(OpCovOutputCount(tokenCovenantId) == 2);
+            } else {
+                require(returned_token.amount == 0);
+                // The seller's cell closes in this spend. Its carrier returns to that
+                // key here, not through a withdraw entry. The pool's own carrier stays.
+                require(tx.outputs[3].scriptPubKey == byte[](new ScriptPubKeyP2PK(pubkey(user_token.owner))));
+                require(tx.outputs[3].value == tx.inputs[user_input].value);
+                require(OpOutputCovenantId(3) == byte[32](0x0000000000000000000000000000000000000000000000000000000000000000));
+                require(OpCovOutputCount(tokenCovenantId) == 1);
+            }
+        }
+        require(tx.outputs[2].value == tx.inputs[token_input].value);
+        require(OpOutputCovenantId(2) == tokenCovenantId);
+        {
+            continue_pool(next_units, next_dust, next_accrued, pool_token.amount, elapsed);
+        }
+        {
+            require(pool_token.token_template == tokenTemplate);
+            validateOutputStateWithInputTemplate(2, pool_token, token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        }
+    }
+
+    // Harvest names no change output, and the pool's outputs equal its input,
+    // so the one other input pays the network fee and signs SIGHASH_ALL.
+    entry harvest(int age) {
+        require(tx.inputs.length == 2);
+        require_p2pk_signed_all(1 - this.activeInputIndex);
+        int elapsed = advance_fade(age);
+        require(OpCovInputCount(tokenCovenantId) == 0);
+        require(accrued >= payoutMin);
+        int input_value = tx.inputs[this.activeInputIndex].value;
+        require(input_value == carrier + accrued + kasUnits * kasScale + kasDust);
+        require(tx.outputs[0].value == input_value - accrued);
+        byte[37] treasury_script = new ScriptPubKeyP2SH(treasury);
+        require(tx.outputs[1].scriptPubKey == byte[](treasury_script));
+        require(tx.outputs[1].value == accrued);
+        continue_pool(kasUnits, kasDust, 0, tokenReserve, elapsed);
+    }
+}

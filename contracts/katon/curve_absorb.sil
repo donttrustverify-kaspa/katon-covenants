@@ -1,0 +1,586 @@
+pragma silverscript ^0.1.0;
+
+// Linear curve, the launch script. The opening window is an order-slip book:
+// buyers' wallets post slips, the launch's opening shards count them, and
+// every counted slip fills at one uniform clearing price with pro-rata fills.
+// The window sells at most half the curve, so it cannot graduate the launch.
+// The last absorb re-locks this covenant id onto CurveTrade (curve_trade.sil).
+// Buys, sells, and buy_graduate run there. `activate` stores `poolSeed`.
+// Combined graduation (docs/CURVE_SPEC.md): on this version the finishing
+// buy births the pool. Older registry versions still use two-step graduate.
+//
+// A launch starts PENDING. `activate` opens it once the Treasury is paid the
+// launch fee. The first batch spends the deployment's peg cell (peg.sil) at
+// input 2 through its `read` entry, and the peg fixes the prices and the
+// fee for every launch the same way: the start price is the graduation
+// target over GUARANTEE_END_MULTIPLE × the whole supply, in millisompi per
+// whole token and rounded down, the end price GUARANTEE_END_MULTIPLE times
+// that, and the fee the peg's USD fee at the price the target implies,
+// rounded up.
+// Genesis carries no price. A PENDING launch cannot be undone. `activate` is
+// its only entry.
+//
+// Launch guarantees (docs/LAUNCH_GUARANTEES.md). Genesis runs no curve code,
+// so a creator can write any terms into a PENDING curve. `activate` refuses
+// every launch whose fair-launch terms are not this template's constants,
+// then writes the curve's covenant id into the policy's marker slot, the
+// activation marker. Every entry past PENDING requires the marker. A genesis
+// output cannot contain its own id, which hashes the script that holds it, so
+// a curve written straight into OPENING or TRADING never trades. Changing a
+// term means a new template version.
+//
+// Scheduled launches. Genesis writes the window start, startDaa, a DAA
+// score, or 0 to open at activation. No entry changes it. `activate` enforces
+// the latest start as a lower bound on the fee payment: tx.daa >= startDaa -
+// scheduleMax. The earliest start and an activation after startDaa cannot be
+// checked here. The builder refuses both and the indexer flags them.
+//
+// Opening shards. `activate` spawns shards 1..K under the curve's id at
+// outputs 1..K. Slips name the shard template and count under the launch id,
+// and each shard tallies its own slips (opening_shard.sil). After the window
+// and the count period, the curve runs four permissionless steps, each with
+// the curve at input 0 and its shards at inputs 1..n running `paired`:
+// `collect` adds up to COLLECT_BATCH shards' tallies and seals the curve
+// with the last one; `fund` gives up to PAYOUT_BATCH shards the one clearing
+// and each its pro-rata token budget, split from the reserve; the shards'
+// own `settle` pays their slips; `absorb` takes up to PAYOUT_BATCH settled
+// shards back, their payments and forfeits onto the curve, and their
+// carriers and empty budget cells' KAS to the creator, who funded them at
+// activation. The window's tokens are assigned in full, so nothing returns
+// to the reserve. The last absorb opens trading and never graduates. Every output of
+// these steps is fixed by the curve's and shards' states. The submitter funds
+// the network fee and gets back only its own change.
+//
+// Value. Past PENDING the curve holds its two carriers plus `raised`, every
+// slip payment, and `forfeited`, the deposits forfeited to its shards.
+// Forfeits never pay a seller: sells pay curve prices, which `raised` covers.
+// They seed the pool at graduation.
+//
+// Cold policy ints and the books are each one byte array. `books` pins the
+// token covenant id and the exact token reserve.
+
+contract CurveAbsorb(
+    int initPhase,
+    int initSold,
+    int initStartDaa,
+    int initWindowDaa,
+    int initP0,
+    int initPEnd,
+    int initCurveSupply,
+    int initPoolSupply,
+    int initCurveCarrier,
+    int initPoolCarrier,
+    int initBps,
+    int initTokenPrefixLen,
+    int initTokenSuffixLen,
+    byte[32] initTokenTemplate,
+    byte[32] initShardTemplate,
+    byte[32] initSlipTemplate,
+    byte[32] initPoolTemplate,
+    byte[32] initTreasury,
+    byte[32] initBurnOwner,
+    byte[32] initExtension,
+    byte[288] initPolicy,
+    byte[104] initBooks,
+    int initPoolSeed,
+    int initGradTreasury,
+    int initGradPool
+) {
+    // mul_div and share_floor read b in MULDIV_DIGITS digits of 10 bits, top
+    // first, and are exact for any divisor under 2^52.
+    int constant MULDIV_RADIX = 1024;
+    int constant MULDIV_TOP_PLACE = 1152921504606846976;
+    int constant MULDIV_DIGITS = 7;
+    int constant MULDIV_DIVISOR_LIMIT = 4503599627370496;
+    // One shard per collect, fund, or absorb. The shard script is 31,864
+    // bytes and normalized transient mass is 2 × transaction size
+    // (docs/kaspa-reference/rusty-kaspa/mass-and-fees.md). A second shard
+    // puts that spend over the 100,000-gram wallet standard.
+    int constant PAYOUT_BATCH = 1;
+    int constant PHASE_TRADING = 1;
+    int constant PHASE_SEALED = 3;
+    int constant SHARD_PAYOUT = 2;
+    // The Covenant Deposit activate requires on the reserve (curve.sil).
+    int constant GUARANTEE_COVENANT_DEPOSIT = 150000000;
+    // Prices are millisompi per whole token, PRICE_SCALE to the sompi (curve.sil).
+    int constant PRICE_SCALE = 1000;
+    // CurveTrade, re-locked by open with its own state. Prefix then suffix.
+    byte[32] constant NEXT_TEMPLATE = byte[32](0xd390334967158872ce1bbff654e5ec61ed92558525a452c14414868afa6ef095);
+    int constant NEXT_PREFIX = 1;
+    int constant NEXT_SUFFIX = 22231;
+    // policy: orderCap, minReserve, kasScale, tokenScale, minKas, minToken,
+    // payoutMin, burnSupply, totalFeeBps, treasuryFeeBps, poolPrefixLen,
+    // poolSuffixLen, sellFeeStartBps, fadeDaa, marker[32],
+    // graduationFeeBps, creatorKey[32], slipDeposit,
+    // scheduleMaxDaa, shardPrefixLen, shardSuffixLen, slipPrefixLen,
+    // slipSuffixLen, minOrder, slipFeeCap, countPeriodDaa, refundDelayDaa,
+    // abortDelayDaa, lateForfeits, shardCarrier.
+    int constant POL_TOKEN_SCALE = 24;
+    int constant POL_BURN = 56;
+    int constant POL_SELL_FEE_START = 96;
+    int constant POL_FADE_DAA = 104;
+    int constant POL_MARKER = 112;
+    int constant POL_CREATOR = 152;
+    int constant POL_SHARD_PREFIX = 200;
+    int constant POL_SHARD_SUFFIX = 208;
+    // books: tokenCovenantId[32], tokenReserve, shardCount, feeRecipient,
+    // demand (whole tokens, the collected tallies), collected, funded,
+    // absorbed, raised, forfeited.
+    int constant BOOK_RESERVE = 32;
+    int constant BOOK_SHARDS = 40;
+    int constant BOOK_DEMAND = 56;
+    int constant BOOK_ABSORBED = 80;
+    int constant BOOK_RAISED = 88;
+    int constant BOOK_FORFEITED = 96;
+    byte constant OWNER_COVENANT = 0x04;
+    byte constant BORROW_OFF = 0x00;
+    byte[32] constant ZERO_ID = byte[32](0x0000000000000000000000000000000000000000000000000000000000000000);
+
+    int phase = initPhase;
+    int sold = initSold;
+    int startDaa = initStartDaa;
+    int windowDaa = initWindowDaa;
+    int p0 = initP0;
+    int pEnd = initPEnd;
+    int curveSupply = initCurveSupply;
+    int poolSupply = initPoolSupply;
+    int curveCarrier = initCurveCarrier;
+    int poolCarrier = initPoolCarrier;
+    int bps = initBps;
+    int tokenPrefixLen = initTokenPrefixLen;
+    int tokenSuffixLen = initTokenSuffixLen;
+    byte[32] tokenTemplate = initTokenTemplate;
+    byte[32] shardTemplate = initShardTemplate;
+    byte[32] slipTemplate = initSlipTemplate;
+    byte[32] poolTemplate = initPoolTemplate;
+    byte[32] treasury = initTreasury;
+    byte[32] burnOwner = initBurnOwner;
+    byte[32] extension = initExtension;
+    byte[288] policy = initPolicy;
+    byte[104] books = initBooks;
+    int poolSeed = initPoolSeed;
+    int gradTreasury = initGradTreasury;
+    int gradPool = initGradPool;
+
+    struct Kcc20Cell {
+        byte[32] token_template;
+        int amount;
+        byte[32] owner;
+        byte owner_scheme;
+        byte borrow_scheme;
+        byte[32] borrow_guard;
+        byte[32] extension_commitment;
+    }
+
+    // OpeningShard's state, field for field.
+    struct ShardState {
+        int phase;
+        int index;
+        int windowStart;
+        int windowDaa;
+        int countPeriodDaa;
+        int refundDelayDaa;
+        int abortDelayDaa;
+        int slipCount;
+        int demand;
+        int escrow;
+        int forfeits;
+        byte[32] chain;
+        int minOrder;
+        int orderCap;
+        int deposit;
+        int feeCap;
+        int fullCost;
+        int curveSupply;
+        int tokenScale;
+        int lateForfeits;
+        int carrier;
+        byte[32] creator;
+        byte[32] slipTemplate;
+        int slipPrefixLen;
+        int slipSuffixLen;
+        byte[32] selfTemplate;
+        int selfPrefixLen;
+        int selfSuffixLen;
+        int clearingTokens;
+        int clearingKas;
+        int totalDemand;
+        int tokenReserve;
+        int settled;
+        byte[32] tokenCovenantId;
+        byte[32] tokenTemplate;
+        int tokenPrefixLen;
+        int tokenSuffixLen;
+        byte[32] extension;
+        int cellValue;
+        int demandPrefix;
+    }
+
+    // CurveTrade's state, field for field.
+    struct TradeState {
+        int phase;
+        int sold;
+        int gradTreasury;
+        int gradPool;
+        int p0;
+        int curveSupply;
+        int poolSupply;
+        int poolSeed;
+        byte[32] marker;
+        byte[32] tokenCovenantId;
+        byte[32] creator;
+        byte[32] treasury;
+        byte[32] tokenTemplate;
+        int tokenPrefixLen;
+        int tokenSuffixLen;
+        int sellFeeStartBps;
+        int fadeDaa;
+    }
+
+
+    // floor or ceil of a * b / d. Reads b in 10-bit digits, top first, as
+    // opening_shard.sil does; exact for any divisor under 2^52.
+    function mul_div(int a, int b, int d, int up) : int {
+        require(a >= 0);
+        require(b >= 0);
+        require(d > 0);
+        require(d < MULDIV_DIVISOR_LIMIT);
+        int r = a % d;
+        int quotient = 0;
+        int rest = 0;
+        int place = MULDIV_TOP_PLACE;
+        for (i, 0, MULDIV_DIGITS, MULDIV_DIGITS) {
+            int shifted = rest * MULDIV_RADIX;
+            int next = shifted % d + r * ((b / place) % MULDIV_RADIX);
+            quotient = quotient * MULDIV_RADIX + shifted / d + next / d;
+            rest = next % d;
+            place = place / MULDIV_RADIX;
+        }
+        int result = (a / d) * b + quotient;
+        if (up == 2) {
+            result = rest;
+        }
+        if (up == 1 && rest > 0) {
+            result = result + 1;
+        }
+        return result;
+    }
+
+    function mul_div_floor(int a, int b, int d) : int {
+        return mul_div(a, b, d, 0);
+    }
+
+    function mul_div_ceil(int a, int b, int d) : int {
+        return mul_div(a, b, d, 1);
+    }
+
+    // floor(a * b / d) with no intermediate over 2^63: each step carries a
+    // remainder under d times one digit. A shard's demand share divides by
+    // the whole opening's demand.
+    function share_floor(int a, int b, int d) : int {
+        require(a >= 0);
+        require(b >= 0);
+        require(d > 0);
+        require(d < MULDIV_DIVISOR_LIMIT);
+        int r = a % d;
+        int quotient = 0;
+        int rest = 0;
+        int place = MULDIV_TOP_PLACE;
+        for (i, 0, MULDIV_DIGITS, MULDIV_DIGITS) {
+            int shifted = rest * MULDIV_RADIX;
+            int next = shifted % d + r * ((b / place) % MULDIV_RADIX);
+            quotient = quotient * MULDIV_RADIX + shifted / d + next / d;
+            rest = next % d;
+            place = place / MULDIV_RADIX;
+        }
+        int result = (a / d) * b + quotient;
+        return result;
+    }
+    // Same rational as curve_trade.sil: target × d × (2S + 6s + 3d) / (8NS).
+    function curve_cost_ceil(int at_sold, int delta) : int {
+        int result = 0;
+        if (delta > 0) {
+            int scale = policy_int(POL_TOKEN_SCALE);
+            int N = (curveSupply + poolSupply) / scale;
+            int S = curveSupply / scale;
+            int d = delta / scale;
+            int s = at_sold / scale;
+            int k = 2 * S + 6 * s + 3 * d;
+            int eightS = 8 * S;
+            int q1 = mul_div(p0, d, N, 0);
+            int r1 = mul_div(p0, d, N, 2);
+            int q2 = mul_div(q1, k, eightS, 0);
+            int r2 = mul_div(q1, k, eightS, 2);
+            int carry = mul_div(r1, k, N, 0);
+            int remK = mul_div(r1, k, N, 2);
+            int extra = 0;
+            if (r2 + carry >= eightS) {
+                extra = 1;
+            }
+            int floor = q2 + extra;
+            int exact = 0;
+            if (extra == 1) {
+                if (r2 + carry == eightS && remK == 0) {
+                    exact = 1;
+                }
+            } else {
+                if (r2 == 0 && r1 == 0) {
+                    exact = 1;
+                }
+            }
+            result = floor;
+            if (exact == 0) {
+                result = floor + 1;
+            }
+        }
+        return result;
+    }
+    function policy_int(int at) : int {
+        return int(byte[8](policy.slice(at, at + 8)));
+    }
+
+    function book_int(int at) : int {
+        return int(byte[8](books.slice(at, at + 8)));
+    }
+
+    function pinned_token() : byte[32] {
+        return byte[32](books.slice(0, 32));
+    }
+    function continue_curve(int output_index, int next_phase, int next_sold, byte[104] next_books) {
+        validateOutputState(output_index, State {
+            phase: next_phase,
+            sold: next_sold,
+            startDaa: startDaa,
+            windowDaa: windowDaa,
+            p0: p0,
+            pEnd: pEnd,
+            curveSupply: curveSupply,
+            poolSupply: poolSupply,
+            curveCarrier: curveCarrier,
+            poolCarrier: poolCarrier,
+            bps: bps,
+            tokenPrefixLen: tokenPrefixLen,
+            tokenSuffixLen: tokenSuffixLen,
+            tokenTemplate: tokenTemplate,
+            shardTemplate: shardTemplate,
+            slipTemplate: slipTemplate,
+            poolTemplate: poolTemplate,
+            treasury: treasury,
+            burnOwner: burnOwner,
+            extension: extension,
+            policy: policy,
+            books: next_books,
+            poolSeed: poolSeed,
+            gradTreasury: gradTreasury,
+            gradPool: gradPool
+        });
+    }
+
+    // One covenant input may authorize several outputs with its id, and KCC-20
+    // releases the reserve to any input carrying that id. So every path pins
+    // the one output that carries the curve's id.
+    function require_single_curve(int output_index) {
+        require(OpCovInputCount(OpInputCovenantId(this.activeInputIndex)) == 1);
+        require(OpCovOutputCount(OpInputCovenantId(this.activeInputIndex)) == 1);
+        require(OpOutputCovenantId(output_index) == OpInputCovenantId(this.activeInputIndex));
+    }
+    function require_activated() {
+        require(byte[32](policy.slice(POL_MARKER, POL_MARKER + 32)) == OpInputCovenantId(this.activeInputIndex));
+    }
+
+    // Every entry that spends the reserve reads it here, so the marker check
+    // covers buy, sell, graduate, fund, and absorb. The reserve's KAS is the
+    // Covenant Deposit and its guard is zero from activation on: a look-alike
+    // cell of the same amount that differs in either is not the reserve.
+    function read_curve_token(int token_input, int input_count) : Kcc20Cell {
+        require_activated();
+        byte[32] token_id = pinned_token();
+        require(token_id != ZERO_ID);
+        require(OpInputCovenantId(token_input) == token_id);
+        require(OpCovInputCount(token_id) == input_count);
+        require(tx.inputs[token_input].value == GUARANTEE_COVENANT_DEPOSIT);
+        Kcc20Cell cell = readInputStateWithTemplate(token_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+        require(cell.token_template == tokenTemplate);
+        require(cell.owner == OpInputCovenantId(this.activeInputIndex));
+        require(cell.owner_scheme == OWNER_COVENANT);
+        require(cell.borrow_scheme == BORROW_OFF);
+        require(cell.borrow_guard == ZERO_ID);
+        require(cell.extension_commitment == extension);
+        require(cell.amount == book_int(BOOK_RESERVE));
+        require(cell.amount > 0);
+        if (phase != PHASE_SEALED) {
+            require(cell.amount == curveSupply - sold + poolSupply + policy_int(POL_BURN));
+        }
+        return cell;
+    }
+
+    // Output `out` is a token cell of `amount` owned by the curve, written
+    // from the KCC-20 leader at `leader`.
+    function curve_token_at(int out, int amount, int leader) {
+        require(OpOutputCovenantId(out) == pinned_token());
+        validateOutputStateWithInputTemplate(out, Kcc20Cell {
+            token_template: tokenTemplate,
+            amount: amount,
+            owner: OpInputCovenantId(this.activeInputIndex),
+            owner_scheme: OWNER_COVENANT,
+            borrow_scheme: BORROW_OFF,
+            borrow_guard: ZERO_ID,
+            extension_commitment: extension
+        }, leader, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+    }
+
+    function read_shard(int input_index) : ShardState {
+        require(OpInputCovenantId(input_index) == OpInputCovenantId(this.activeInputIndex));
+        return readInputStateWithTemplate(input_index, policy_int(POL_SHARD_PREFIX), policy_int(POL_SHARD_SUFFIX), shardTemplate);
+    }
+
+    // Fill-based clearing KAS for one payout shard: matches the sum of
+    // `payment_of` on its slips (opening_shard.sil).
+    // Shards 1..n at inputs 1..n, each with every slip it counted settled,
+    // end here. Each one's budget cell, owned by the curve's id and holding
+    // zero tokens, is input n + 1 + i, after the reserve at n + 1. The curve
+    // takes each shard's slip payments and forfeits at output 0. The
+    // creator's key takes the shard carriers and the cells' KAS at output 1,
+    // which the creator funded at activation. The reserve is unchanged at
+    // output 2: the window assigned every token it sold. The last absorb
+    // opens trading with sold equal to the clearing, at most half the curve,
+    // and raised equal to the clearing KAS. It never writes GRADUATING.
+    entry absorb(int n) {
+        require(phase == PHASE_SEALED);
+        require(this.activeInputIndex == 0);
+        require(n >= 1);
+        require(n <= PAYOUT_BATCH);
+        byte[32] id = OpInputCovenantId(0);
+        byte[32] token_id = pinned_token();
+        require(OpCovInputCount(id) == n + 1);
+        require(OpCovOutputCount(id) == 1);
+        require(OpOutputCovenantId(0) == id);
+        int reserve_amount = 0;
+        {
+            Kcc20Cell reserve = read_curve_token(n + 1, n + 1);
+            reserve_amount = reserve.amount;
+        }
+        int in_value = tx.inputs[0].value;
+        require(in_value == curveCarrier + poolCarrier + book_int(BOOK_RAISED) + book_int(BOOK_FORFEITED));
+        int paid = 0;
+        int forfeits = 0;
+        int returned = 0;
+        int unsold = 0;
+        for (i, 1, 2, 1) {
+            ShardState shard = read_shard(i);
+            require(shard.phase == SHARD_PAYOUT);
+            require(shard.settled == shard.slipCount);
+            int value = tx.inputs[i].value;
+            require(value >= shard.carrier + shard.forfeits);
+            int kas_share = 0;
+            if (shard.demand > 0) {
+                require(shard.totalDemand > 0);
+                require(shard.clearingTokens > 0);
+                int end = shard.demandPrefix + shard.demand;
+                int slice = shard.clearingTokens / shard.tokenScale;
+                int fs = share_floor(shard.demandPrefix, slice, shard.totalDemand) * shard.tokenScale;
+                int fe = share_floor(end, slice, shard.totalDemand) * shard.tokenScale;
+                kas_share = share_floor(fe, shard.clearingKas, shard.clearingTokens) - share_floor(fs, shard.clearingKas, shard.clearingTokens);
+            }
+            require(value - shard.carrier - shard.forfeits == kas_share);
+            paid = paid + kas_share;
+            forfeits = forfeits + shard.forfeits;
+            int rest_input = n + 1 + i;
+            require(OpInputCovenantId(rest_input) == token_id);
+            Kcc20Cell rest = readInputStateWithTemplate(rest_input, tokenPrefixLen, tokenSuffixLen, tokenTemplate);
+            require(rest.token_template == tokenTemplate);
+            require(rest.amount == shard.tokenReserve);
+            require(rest.owner == id);
+            require(rest.owner_scheme == OWNER_COVENANT);
+            require(rest.borrow_scheme == BORROW_OFF);
+            require(rest.extension_commitment == extension);
+            require(rest.amount == 0);
+            returned = returned + shard.carrier + tx.inputs[rest_input].value;
+        }
+        require(tx.outputs[0].value == in_value + paid + forfeits);
+        byte[36] creator_script = new ScriptPubKeyP2PK(pubkey(byte[32](policy.slice(POL_CREATOR, POL_CREATOR + 32))));
+        require(tx.outputs[1].scriptPubKey == byte[](creator_script));
+        require(OpOutputCovenantId(1) == ZERO_ID);
+        require(tx.outputs[1].value == returned);
+        require(tx.outputs[2].value == tx.inputs[n + 1].value);
+        curve_token_at(2, reserve_amount + unsold, n + 1);
+        require(OpCovOutputCount(token_id) == 1);
+        int raised = book_int(BOOK_RAISED) + paid;
+        int forfeited = book_int(BOOK_FORFEITED) + forfeits;
+        int absorbed = book_int(BOOK_ABSORBED) + n;
+        int next_reserve = reserve_amount + unsold;
+        int next_phase = PHASE_SEALED;
+        int next_sold = sold;
+        if (absorbed == book_int(BOOK_SHARDS)) {
+            next_sold = curveSupply + poolSupply + policy_int(POL_BURN) - next_reserve;
+            int scale = policy_int(POL_TOKEN_SCALE);
+            require(curveSupply % scale == 0);
+            int whole_supply = curveSupply / scale;
+            require(whole_supply % 2 == 0);
+            int half = whole_supply / 2;
+            int total = book_int(BOOK_DEMAND);
+            int tokens = 0;
+            if (total > 0) {
+                tokens = total;
+                if (tokens > half) {
+                    tokens = half;
+                }
+            }
+            int clearing = 0;
+            if (tokens > 0) {
+                clearing = curve_cost_ceil(0, tokens * scale);
+            }
+            require(next_sold == tokens * scale);
+            require(next_sold <= curveSupply / 2);
+            require(raised == clearing);
+            require(poolSeed > 0);
+            next_phase = PHASE_TRADING;
+        }
+        byte[104] next_books = byte[104](books.slice(0, BOOK_RESERVE) + byte[](next_reserve as byte[8]) + books.slice(BOOK_SHARDS, BOOK_ABSORBED) + byte[](absorbed as byte[8]) + byte[](raised as byte[8]) + byte[](forfeited as byte[8]));
+        // The last absorb writes TRADING on this script. `open` re-locks onto
+        // CurveTrade. The trade script stays out of this witness: beside a
+        // shard and the token cells it exceeds the wallet's mass.
+        continue_curve(0, next_phase, next_sold, next_books);
+    }
+
+    // The last absorb wrote TRADING on this script. Re-lock onto CurveTrade
+    // with only what trading reads: the reserve is what the books say,
+    // curveSupply − sold + poolSupply, and every other term is a CurveTrade
+    // constant `activate` already enforced. `next_code` is that script's
+    // prefix then suffix, revealed only by this spend.
+    entry open(byte[] next_code) {
+        require(phase == PHASE_TRADING);
+        require_activated();
+        require(this.activeInputIndex == 0);
+        require(book_int(BOOK_ABSORBED) == book_int(BOOK_SHARDS));
+        require(sold <= curveSupply / 2);
+        require(book_int(BOOK_RESERVE) == curveSupply - sold + poolSupply);
+        require(poolSeed > 0);
+        require(gradTreasury == 0);
+        require(gradPool == 0);
+        require_single_curve(0);
+        require(tx.outputs[0].value == tx.inputs[0].value);
+        require(OpCovInputCount(pinned_token()) == 0);
+        require(next_code.length == NEXT_PREFIX + NEXT_SUFFIX);
+        validateOutputStateWithTemplate(0, TradeState {
+            phase: PHASE_TRADING,
+            sold: sold,
+            gradTreasury: 0,
+            gradPool: 0,
+            p0: p0,
+            curveSupply: curveSupply,
+            poolSupply: poolSupply,
+            poolSeed: poolSeed,
+            marker: OpInputCovenantId(0),
+            tokenCovenantId: pinned_token(),
+            creator: byte[32](policy.slice(POL_CREATOR, POL_CREATOR + 32)),
+            treasury: treasury,
+            tokenTemplate: tokenTemplate,
+            tokenPrefixLen: tokenPrefixLen,
+            tokenSuffixLen: tokenSuffixLen,
+            sellFeeStartBps: policy_int(POL_SELL_FEE_START),
+            fadeDaa: policy_int(POL_FADE_DAA)
+        }, next_code.slice(0, NEXT_PREFIX), next_code.slice(NEXT_PREFIX, next_code.length), NEXT_TEMPLATE);
+    }
+
+}

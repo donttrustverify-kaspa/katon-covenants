@@ -1,0 +1,410 @@
+pragma silverscript ^0.1.0;
+
+// Linear curve, the launch script. The opening window is an order-slip book:
+// buyers' wallets post slips, the launch's opening shards count them, and
+// every counted slip fills at one uniform clearing price with pro-rata fills.
+// The window sells at most half the curve, so it cannot graduate the launch.
+// The last absorb re-locks this covenant id onto CurveTrade (curve_trade.sil).
+// Buys, sells, and buy_graduate run there. `activate` stores `poolSeed`.
+// Combined graduation (docs/CURVE_SPEC.md): on this version the finishing
+// buy births the pool. Older registry versions still use two-step graduate.
+//
+// A launch starts PENDING. `activate` opens it once the Treasury is paid the
+// launch fee. The first batch spends the deployment's peg cell (peg.sil) at
+// input 2 through its `read` entry, and the peg fixes the prices and the
+// fee for every launch the same way: the start price is the graduation
+// target over GUARANTEE_END_MULTIPLE × the whole supply, in millisompi per
+// whole token and rounded down, the end price GUARANTEE_END_MULTIPLE times
+// that, and the fee the peg's USD fee at the price the target implies,
+// rounded up.
+// Genesis carries no price. A PENDING launch cannot be undone. `activate` is
+// its only entry.
+//
+// Launch guarantees (docs/LAUNCH_GUARANTEES.md). Genesis runs no curve code,
+// so a creator can write any terms into a PENDING curve. `activate` refuses
+// every launch whose fair-launch terms are not this template's constants,
+// then writes the curve's covenant id into the policy's marker slot, the
+// activation marker. Every entry past PENDING requires the marker. A genesis
+// output cannot contain its own id, which hashes the script that holds it, so
+// a curve written straight into OPENING or TRADING never trades. Changing a
+// term means a new template version.
+//
+// Scheduled launches. Genesis writes startDaa, the delay in DAA scores from
+// activation to the window start, between SCHEDULE_MIN_DAA and
+// scheduleMax. Each shard's start is the DAA score at which consensus
+// accepted its activation, plus that delay. LinearCurve's `handoff` reads
+// the same score from the curve and writes that start into startDaa here,
+// so on this script startDaa is the window start itself. No entry changes
+// it, and `collect` requires every shard's start to equal it.
+//
+// Opening shards. `activate` spawns shards 1..K under the curve's id at
+// outputs 1..K. Slips name the shard template and count under the launch id,
+// and each shard tallies its own slips (opening_shard.sil). After the window
+// and the count period, the curve runs four permissionless steps, each with
+// the curve at input 0 and its shards at inputs 1..n running `paired`:
+// `collect` adds up to COLLECT_BATCH shards' tallies and seals the curve
+// with the last one; `fund` gives up to PAYOUT_BATCH shards the one clearing
+// and each its pro-rata token budget, split from the reserve; the shards'
+// own `settle` pays their slips; `absorb` takes up to PAYOUT_BATCH settled
+// shards back, their payments and forfeits onto the curve, and their
+// carriers and empty budget cells' KAS to the creator, who funded them at
+// activation. The window's tokens are assigned in full, so nothing returns
+// to the reserve. The last absorb opens trading and never graduates. Every output of
+// these steps is fixed by the curve's and shards' states. The submitter funds
+// the network fee and gets back only its own change.
+//
+// Value. Past PENDING the curve holds its two carriers plus `raised`, every
+// slip payment, and `forfeited`, the deposits forfeited to its shards.
+// Forfeits never pay a seller: sells pay curve prices, which `raised` covers.
+// They seed the pool at graduation.
+//
+// Cold policy ints and the books are each one byte array. `books` pins the
+// token covenant id and the exact token reserve.
+
+contract CurveCollect(
+    int initPhase,
+    int initSold,
+    int initStartDaa,
+    int initWindowDaa,
+    int initP0,
+    int initPEnd,
+    int initCurveSupply,
+    int initPoolSupply,
+    int initCurveCarrier,
+    int initPoolCarrier,
+    int initBps,
+    int initTokenPrefixLen,
+    int initTokenSuffixLen,
+    byte[32] initTokenTemplate,
+    byte[32] initShardTemplate,
+    byte[32] initSlipTemplate,
+    byte[32] initPoolTemplate,
+    byte[32] initTreasury,
+    byte[32] initBurnOwner,
+    byte[32] initExtension,
+    byte[288] initPolicy,
+    byte[104] initBooks,
+    int initPoolSeed,
+    int initGradTreasury,
+    int initGradPool
+) {
+    // One shard per collect, fund, or absorb. The shard script is 24,374
+    // bytes and normalized transient mass is 2 × transaction size
+    // (docs/kaspa-reference/rusty-kaspa/mass-and-fees.md). A second shard
+    // puts that spend over the 100,000-gram wallet standard.
+    int constant COLLECT_BATCH = 1;
+    // `fairLaunch.slips.sealQuietMs` and `sealHardCapMs` in `the published launch terms`,
+    // in DAA scores. The tx-builder parity test locks them together.
+    int constant SEAL_QUIET_DAA = 1200;
+    int constant SEAL_HARD_CAP_DAA = 36000;
+    int constant PHASE_OPENING = 0;
+    int constant PHASE_SEALED = 3;
+    int constant SHARD_COUNTING = 0;
+    int constant SHARD_COLLECTED = 1;
+    // CurveFund, re-locked by handoff. Prefix then suffix, no state.
+    byte[32] constant NEXT_TEMPLATE = byte[32](0xe0b6c4445a6f610bffb0af3ab437a098b3497660546b220ecf2d1d428227b13e);
+    int constant NEXT_PREFIX = 1;
+    int constant NEXT_SUFFIX = 11077;
+    // policy: orderCap, minReserve, kasScale, tokenScale, minKas, minToken,
+    // payoutMin, burnSupply, totalFeeBps, treasuryFeeBps, poolPrefixLen,
+    // poolSuffixLen, sellFeeStartBps, fadeDaa, marker[32],
+    // graduationFeeBps, creatorKey[32], slipDeposit,
+    // scheduleMaxDaa, shardPrefixLen, shardSuffixLen, slipPrefixLen,
+    // slipSuffixLen, minOrder, slipFeeCap, countPeriodDaa, refundDelayDaa,
+    // abortDelayDaa, lateForfeits, shardCarrier.
+    int constant POL_MARKER = 112;
+    int constant POL_SHARD_PREFIX = 200;
+    int constant POL_SHARD_SUFFIX = 208;
+    int constant POL_COUNT_PERIOD = 248;
+    // books: tokenCovenantId[32], tokenReserve, shardCount, feeRecipient,
+    // demand (whole tokens, the collected tallies), collected, funded,
+    // absorbed, raised, forfeited.
+    int constant BOOK_SHARDS = 40;
+    int constant BOOK_DEMAND = 56;
+    int constant BOOK_COLLECTED = 64;
+    int constant BOOK_FUNDED = 72;
+    int constant BOOK_ABSORBED = 80;
+
+    int phase = initPhase;
+    int sold = initSold;
+    int startDaa = initStartDaa;
+    int windowDaa = initWindowDaa;
+    int p0 = initP0;
+    int pEnd = initPEnd;
+    int curveSupply = initCurveSupply;
+    int poolSupply = initPoolSupply;
+    int curveCarrier = initCurveCarrier;
+    int poolCarrier = initPoolCarrier;
+    int bps = initBps;
+    int tokenPrefixLen = initTokenPrefixLen;
+    int tokenSuffixLen = initTokenSuffixLen;
+    byte[32] tokenTemplate = initTokenTemplate;
+    byte[32] shardTemplate = initShardTemplate;
+    byte[32] slipTemplate = initSlipTemplate;
+    byte[32] poolTemplate = initPoolTemplate;
+    byte[32] treasury = initTreasury;
+    byte[32] burnOwner = initBurnOwner;
+    byte[32] extension = initExtension;
+    byte[288] policy = initPolicy;
+    byte[104] books = initBooks;
+    int poolSeed = initPoolSeed;
+    int gradTreasury = initGradTreasury;
+    int gradPool = initGradPool;
+
+    // OpeningShard's state, field for field.
+    struct ShardState {
+        int phase;
+        int index;
+        int windowStart;
+        int windowDaa;
+        int countPeriodDaa;
+        int refundDelayDaa;
+        int abortDelayDaa;
+        int slipCount;
+        int demand;
+        int escrow;
+        int forfeits;
+        byte[32] chain;
+        int minOrder;
+        int orderCap;
+        int deposit;
+        int feeCap;
+        int fullCost;
+        int curveSupply;
+        int tokenScale;
+        int lateForfeits;
+        int carrier;
+        byte[32] creator;
+        byte[32] slipTemplate;
+        int slipPrefixLen;
+        int slipSuffixLen;
+        byte[32] selfTemplate;
+        int selfPrefixLen;
+        int selfSuffixLen;
+        int clearingTokens;
+        int clearingKas;
+        int totalDemand;
+        int tokenReserve;
+        int settled;
+        byte[32] tokenCovenantId;
+        byte[32] tokenTemplate;
+        int tokenPrefixLen;
+        int tokenSuffixLen;
+        byte[32] extension;
+        int cellValue;
+        int demandPrefix;
+    }    function policy_int(int at) : int {
+        return int(byte[8](policy.slice(at, at + 8)));
+    }
+
+    function book_int(int at) : int {
+        return int(byte[8](books.slice(at, at + 8)));
+    }
+
+    function pinned_token() : byte[32] {
+        return byte[32](books.slice(0, 32));
+    }
+    function continue_curve(int output_index, int next_phase, int next_sold, byte[104] next_books) {
+        validateOutputState(output_index, State {
+            phase: next_phase,
+            sold: next_sold,
+            startDaa: startDaa,
+            windowDaa: windowDaa,
+            p0: p0,
+            pEnd: pEnd,
+            curveSupply: curveSupply,
+            poolSupply: poolSupply,
+            curveCarrier: curveCarrier,
+            poolCarrier: poolCarrier,
+            bps: bps,
+            tokenPrefixLen: tokenPrefixLen,
+            tokenSuffixLen: tokenSuffixLen,
+            tokenTemplate: tokenTemplate,
+            shardTemplate: shardTemplate,
+            slipTemplate: slipTemplate,
+            poolTemplate: poolTemplate,
+            treasury: treasury,
+            burnOwner: burnOwner,
+            extension: extension,
+            policy: policy,
+            books: next_books,
+            poolSeed: poolSeed,
+            gradTreasury: gradTreasury,
+            gradPool: gradPool
+        });
+    }
+
+    // One covenant input may authorize several outputs with its id, and KCC-20
+    // releases the reserve to any input carrying that id. So every path pins
+    // the one output that carries the curve's id.
+    function require_single_curve(int output_index) {
+        require(OpCovInputCount(OpInputCovenantId(this.activeInputIndex)) == 1);
+        require(OpCovOutputCount(OpInputCovenantId(this.activeInputIndex)) == 1);
+        require(OpOutputCovenantId(output_index) == OpInputCovenantId(this.activeInputIndex));
+    }
+    function require_activated() {
+        require(byte[32](policy.slice(POL_MARKER, POL_MARKER + 32)) == OpInputCovenantId(this.activeInputIndex));
+    }    function read_shard(int input_index) : ShardState {
+        require(OpInputCovenantId(input_index) == OpInputCovenantId(this.activeInputIndex));
+        return readInputStateWithTemplate(input_index, policy_int(POL_SHARD_PREFIX), policy_int(POL_SHARD_SUFFIX), shardTemplate);
+    }    // Shards 1..n at inputs and outputs 1..n stop counting once the window
+    // and the count period have passed and counting has gone quiet, and the
+    // curve adds their tallies. Only `count` moves a counting shard before
+    // the seal, so each count restarts the quiet time.
+    // A collected shard is never counting again, so no tally is added twice,
+    // and the last one seals the curve: the opening's demand is final.
+    entry collect(int n) {
+        {
+            require(phase == PHASE_OPENING);
+            require_activated();
+            require(this.activeInputIndex == 0);
+            require(n >= 1);
+            require(n <= COLLECT_BATCH);
+            byte[32] id = OpInputCovenantId(0);
+            require(OpCovInputCount(id) == n + 1);
+            require(OpCovOutputCount(id) == n + 1);
+            require(OpOutputCovenantId(0) == id);
+            require(OpCovInputCount(pinned_token()) == 0);
+            require(tx.outputs[0].value == tx.inputs[0].value);
+        }
+        int demand = book_int(BOOK_DEMAND);
+        int collected_before = book_int(BOOK_COLLECTED);
+        for (i, 1, 2, 1) {
+            ShardState shard = read_shard(i);
+            require(shard.phase == SHARD_COUNTING);
+            // Index order, so each shard's demandPrefix is the sum of the
+            // earlier shards and is fixed before the clearing exists.
+            require(shard.index == collected_before + i);
+            // A shard that never moved reads its activation's DAA score, plus
+            // the start delay the curve wrote as minus its windowStart.
+            int start = shard.windowStart;
+            if (start <= 0) {
+                int born = OpTxInputDaaScore(i);
+                require(born > 0);
+                start = born - shard.windowStart;
+            }
+            // The start the curve recorded at handoff, which readers take
+            // from this coin while slips are placed.
+            require(start == startDaa);
+            require(tx.daa >= start + windowDaa + policy_int(POL_COUNT_PERIOD));
+            // Quiet seal: SEAL_QUIET_DAA after the shard last moved, or after
+            // the window end if it has not moved since, and never later than
+            // SEAL_HARD_CAP_DAA after the window end.
+            int end = start + windowDaa;
+            int seal = OpTxInputDaaScore(i);
+            if (seal < end) {
+                seal = end;
+            }
+            seal = seal + SEAL_QUIET_DAA;
+            if (seal > end + SEAL_HARD_CAP_DAA) {
+                seal = end + SEAL_HARD_CAP_DAA;
+            }
+            require(tx.daa >= seal);
+            require(OpOutputCovenantId(i) == OpInputCovenantId(0));
+            require(tx.outputs[i].value == tx.inputs[i].value);
+            demand = demand + shard.demand;
+            // Rebinding `shard` keeps its unchanged fields in their stack
+            // slots. A struct literal argument would copy all of them and
+            // push collect past 80% of MAX_STACK_SIZE
+            // (docs/kaspa-reference/rusty-kaspa/script-engine.md).
+            shard = ShardState {
+                phase: SHARD_COLLECTED,
+                index: shard.index,
+                windowStart: start,
+                windowDaa: shard.windowDaa,
+                countPeriodDaa: shard.countPeriodDaa,
+                refundDelayDaa: shard.refundDelayDaa,
+                abortDelayDaa: shard.abortDelayDaa,
+                slipCount: shard.slipCount,
+                demand: shard.demand,
+                escrow: shard.escrow,
+                forfeits: shard.forfeits,
+                chain: shard.chain,
+                minOrder: shard.minOrder,
+                orderCap: shard.orderCap,
+                deposit: shard.deposit,
+                feeCap: shard.feeCap,
+                fullCost: shard.fullCost,
+                curveSupply: shard.curveSupply,
+                tokenScale: shard.tokenScale,
+                lateForfeits: shard.lateForfeits,
+                carrier: shard.carrier,
+                creator: shard.creator,
+                slipTemplate: shard.slipTemplate,
+                slipPrefixLen: shard.slipPrefixLen,
+                slipSuffixLen: shard.slipSuffixLen,
+                selfTemplate: shard.selfTemplate,
+                selfPrefixLen: shard.selfPrefixLen,
+                selfSuffixLen: shard.selfSuffixLen,
+                clearingTokens: shard.clearingTokens,
+                clearingKas: shard.clearingKas,
+                totalDemand: shard.totalDemand,
+                tokenReserve: shard.tokenReserve,
+                settled: shard.settled,
+                tokenCovenantId: shard.tokenCovenantId,
+                tokenTemplate: shard.tokenTemplate,
+                tokenPrefixLen: shard.tokenPrefixLen,
+                tokenSuffixLen: shard.tokenSuffixLen,
+                extension: shard.extension,
+                cellValue: shard.cellValue,
+                // `demand` already includes this shard, so the prefix is the earlier shards only.
+                demandPrefix: demand - shard.demand
+            };
+            validateOutputStateWithInputTemplate(i, shard, i, policy_int(POL_SHARD_PREFIX), policy_int(POL_SHARD_SUFFIX), shardTemplate);
+        }
+        int collected = book_int(BOOK_COLLECTED) + n;
+        require(collected <= book_int(BOOK_SHARDS));
+        int next_phase = PHASE_OPENING;
+        if (collected == book_int(BOOK_SHARDS)) {
+            next_phase = PHASE_SEALED;
+        }
+        continue_curve(0, next_phase, sold, byte[104](books.slice(0, BOOK_DEMAND) + byte[](demand as byte[8]) + byte[](collected as byte[8]) + books.slice(BOOK_FUNDED, 104)));
+    }
+    // Re-lock this covenant id onto the next script. `code` is that script's
+    // prefix then suffix, revealed only by this spend.
+    function relay(byte[] code) {
+        require(code.length == NEXT_PREFIX + NEXT_SUFFIX);
+        validateOutputStateWithTemplate(0, State {
+            phase: phase,
+            sold: sold,
+            startDaa: startDaa,
+            windowDaa: windowDaa,
+            p0: p0,
+            pEnd: pEnd,
+            curveSupply: curveSupply,
+            poolSupply: poolSupply,
+            curveCarrier: curveCarrier,
+            poolCarrier: poolCarrier,
+            bps: bps,
+            tokenPrefixLen: tokenPrefixLen,
+            tokenSuffixLen: tokenSuffixLen,
+            tokenTemplate: tokenTemplate,
+            shardTemplate: shardTemplate,
+            slipTemplate: slipTemplate,
+            poolTemplate: poolTemplate,
+            treasury: treasury,
+            burnOwner: burnOwner,
+            extension: extension,
+            policy: policy,
+            books: books,
+            poolSeed: poolSeed,
+            gradTreasury: gradTreasury,
+            gradPool: gradPool
+        }, code.slice(0, NEXT_PREFIX), code.slice(NEXT_PREFIX, code.length), NEXT_TEMPLATE);
+    }
+
+
+    entry handoff(byte[] next_code) {
+        require_activated();
+        require(this.activeInputIndex == 0);
+        require_single_curve(0);
+        require(tx.outputs[0].value == tx.inputs[0].value);
+        require(OpCovInputCount(pinned_token()) == 0);
+        require(phase == PHASE_SEALED);
+        require(book_int(BOOK_COLLECTED) == book_int(BOOK_SHARDS));
+        require(book_int(BOOK_FUNDED) == 0);
+        require(book_int(BOOK_ABSORBED) == 0);
+        relay(next_code);
+    }
+
+}

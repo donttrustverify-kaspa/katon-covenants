@@ -1,0 +1,130 @@
+pragma silverscript ^0.1.0;
+
+// One opening order. A buyer's wallet creates it as a plain P2SH output
+// (shard = 0) whose value is the escrow plus the refundable deposit. A
+// counting shard re-creates it under the launch id with shard = s, at the
+// output index of its input, and the payout of shard s later settles it.
+//
+// The slip trusts only an opening shard: input 0 must carry the launch id
+// and the shard template. The curve and other counted slips also carry the
+// launch id, so the id alone would let two counted slips release each other.
+// The shard enforces every count, settle, and abort rule.
+//
+// Anyone can send an uncounted slip back to its owner, with no key. The
+// output at the slip's own input index pays the owner's P2PK the slip's value
+// less at most REFUND_FEE_CAP, which pays the network fee. A slip that arrived
+// after the window may go back at `refundDaa`; any other only once the seal
+// is allowed regardless (SEAL_HARD_CAP_DAA after the window end), so it is
+// never pulled while it can still be counted.
+// docs/kaspa-reference/security/double-satisfaction.md.
+
+contract OrderSlip(
+    byte[32] initLaunchId,
+    byte[32] initOwner,
+    int initDemand,
+    int initRefundDaa,
+    int initShard,
+    byte[32] initShardTemplate,
+    int initShardPrefixLen,
+    int initShardSuffixLen,
+    int initPrefix
+) {
+    byte[32] constant ZERO_ID = byte[32](0x0000000000000000000000000000000000000000000000000000000000000000);
+    // LinearCurve's GUARANTEE_REFUND_DELAY_DAA, CurveCollect's
+    // SEAL_HARD_CAP_DAA, and LinearCurve's GUARANTEE_SLIP_FEE_CAP.
+    int constant REFUND_DELAY_DAA = 3000;
+    int constant SEAL_HARD_CAP_DAA = 36000;
+    int constant REFUND_FEE_CAP = 10000000;
+
+    byte[32] launchId = initLaunchId;
+    // x-only Schnorr key. Refunds, token cells, and settle refunds pay it.
+    byte[32] owner = initOwner;
+    // Token base units, a whole number of tokens.
+    int demand = initDemand;
+    // windowEnd + refundDelay, a DAA score.
+    int refundDaa = initRefundDaa;
+    // 0 while uncounted, else the counting shard's index.
+    int shard = initShard;
+    byte[32] shardTemplate = initShardTemplate;
+    int shardPrefixLen = initShardPrefixLen;
+    int shardSuffixLen = initShardSuffixLen;
+    // Whole tokens of this shard's demand up to and including this slip.
+    // 0 until count. Count order is fixed before the clearing exists, so the
+    // later pro-rata slice cannot be aimed.
+    int prefix = initPrefix;
+
+    // OpeningShard's state, field for field.
+    struct ShardView {
+        int phase;
+        int index;
+        int windowStart;
+        int windowDaa;
+        int countPeriodDaa;
+        int refundDelayDaa;
+        int abortDelayDaa;
+        int slipCount;
+        int demand;
+        int escrow;
+        int forfeits;
+        byte[32] chain;
+        int minOrder;
+        int orderCap;
+        int deposit;
+        int feeCap;
+        int fullCost;
+        int curveSupply;
+        int tokenScale;
+        int lateForfeits;
+        int carrier;
+        byte[32] creator;
+        byte[32] slipTemplate;
+        int slipPrefixLen;
+        int slipSuffixLen;
+        byte[32] selfTemplate;
+        int selfPrefixLen;
+        int selfSuffixLen;
+        int clearingTokens;
+        int clearingKas;
+        int totalDemand;
+        int tokenReserve;
+        int settled;
+        byte[32] tokenCovenantId;
+        byte[32] tokenTemplate;
+        int tokenPrefixLen;
+        int tokenSuffixLen;
+        byte[32] extension;
+        int cellValue;
+        int demandPrefix;
+    }
+
+    // Input 0 is an opening shard of this launch. Everything else is the
+    // shard's to check.
+    entry delegate() {
+        require(launchId != ZERO_ID);
+        require(this.activeInputIndex != 0);
+        require(OpInputCovenantId(0) == launchId);
+        ShardView opening = readInputStateWithTemplate(0, shardPrefixLen, shardSuffixLen, shardTemplate);
+        require(opening.index > 0);
+    }
+
+    // Uncounted slips only: a counted slip leaves through its shard.
+    // Each slip pays the output at its own index, so two slips cannot satisfy
+    // themselves against one output.
+    entry refund() {
+        require(shard == 0);
+        int me = this.activeInputIndex;
+        require(OpInputCovenantId(me) == ZERO_ID);
+        int arrived = OpTxInputDaaScore(me);
+        require(arrived > 0);
+        int windowEnd = refundDaa - REFUND_DELAY_DAA;
+        int open = windowEnd + SEAL_HARD_CAP_DAA;
+        if (arrived > windowEnd) {
+            open = refundDaa;
+        }
+        require(tx.daa >= open);
+        byte[36] owner_spk = new ScriptPubKeyP2PK(pubkey(owner));
+        require(tx.outputs[me].scriptPubKey == byte[](owner_spk));
+        require(OpOutputCovenantId(me) == ZERO_ID);
+        require(tx.outputs[me].value >= tx.inputs[me].value - REFUND_FEE_CAP);
+    }
+}
